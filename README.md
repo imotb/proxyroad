@@ -1,10 +1,9 @@
 # ProxyRoad
 
 **Smart Proxy & Tor Utility for Ubuntu / Debian servers**
-
 **پروکسی‌رود — ابزار هوشمند پروکسی و تور برای سرورهای اوبونتو و دبیان**
 
-[![Version](https://img.shields.io/badge/version-2.0.2-blue)](https://github.com/imotb/proxyroad/releases)
+[![Version](https://img.shields.io/badge/version-2.0.3-blue)](https://github.com/imotb/proxyroad/releases)
 [![Platform](https://img.shields.io/badge/platform-Ubuntu%20%7C%20Debian-orange)](#requirements)
 [![Shell](https://img.shields.io/badge/bash-single--file-green)](#what-is-proxyroad)
 [![License](https://img.shields.io/badge/license-TBD-lightgrey)](#-license)
@@ -39,7 +38,9 @@ paths; it **never** edits firewall rules or the SSH daemon configuration.
   only for TUN mode.
 - **SSH-safety guardrails** — before enabling TUN, the script checks `SSH_CONNECTION` (or `/etc/proxyroad/ssh-client-ip`, or prompts for an optional IPv4/IPv6 management IP in a local console session; leaving it blank cleanly cancels TUN mode), verifies the IP is routable, offers an opt-in boot toggle (default **off**), schedules a **120-second rollback timer**, and ships a manual `proxyroad-tun-rollback [--now|--cancel]` command.
 - **Never touches distro services** — uses its own isolated Tor instance; if the distribution Tor occupies port 9050, ProxyRoad auto-selects a free isolated port (e.g. `9052`) and only disables the distro service after explicit consent.
-- **Validated subscription & config pipeline** — subscription URLs (including `#fragment` names) are fetched with the `HiddifyNext/4.0.0` User-Agent, checked against HTML error pages and empty/HTTP-error responses, normalized via `hiddify-core parse` into `/var/lib/proxyroad/hiddify/active-config` (never passing a raw URL line to `run -c`), and verified with a 15-second post-start port health check.
+- **Validated subscription & config pipeline** — subscription URLs (including `#fragment` names) are fetched with the `HiddifyNext/4.0.0` User-Agent, checked against HTML error pages and empty/HTTP-error responses, normalized via `hiddify-core parse` into `/var/lib/proxyroad/hiddify/active-config` (never passing a raw URL line to `run -c`), and verified with a configurable post-start health check (`PROXYROAD_START_WAIT_SEC`, default `60`s).
+- **Non-destructive re-runs (ask before updating)** — if Hiddify Core or Tor is already installed, **Install & Configure** asks before downloading updates (default **No** keeps the existing installed component).
+- **Flexible Tor bridge input** — manual bridge entry accepts `obfs4`, `snowflake`, and `webtunnel` lines with or without a leading `Bridge ` prefix, supporting IPv4, bracketed IPv6 (`[...]`), and hostnames, and normalizes them into `torrc`.
 - **Per-node benchmark** — splits a config into single-node probes (max **3
   concurrent**, isolated working dirs, always cleaned up), measures median
   latency and success rate, caches results in `index.json`.
@@ -128,6 +129,7 @@ full option reference (`--name`, `--value`, `--mode`, `--interval`, `--json`,
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `PROXYROAD_TOR_WAIT_SEC` | `90` | Max wait for Tor bootstrap before warning |
+| `PROXYROAD_START_WAIT_SEC` | `60` | Max wait for Hiddify core readiness (port/TUN) |
 | `PROXYROAD_TEST_URL` | `https://www.gstatic.com/generate_204` | Benchmark target URL |
 | `PROXYROAD_TEST_TIMEOUT` | `5` | Per-probe timeout (seconds) |
 | `PROXYROAD_SKIP_EGRESS` | `0` | Set `1` to skip egress-IP probing in diagnostics |
@@ -181,7 +183,19 @@ samples per node; the median latency and success rate are stored in
   When `SSH_CONNECTION` is unset, ProxyRoad checks `/etc/proxyroad/ssh-client-ip`
   and otherwise prompts for an optional IPv4/IPv6 management address. Leaving
   the prompt blank cancels TUN mode cleanly so you can use **Local proxy only**
-  mode on a local console.
+  mode on a local console. Note that `hiddify-core --tun` creates `tun0` and
+  Clash/gRPC APIs (`127.0.0.1:16756` / `17078`) rather than a mixed TCP port,
+  so TUN readiness checks `tun*` + Clash/gRPC API while Local/Env modes check
+  the configured proxy port. On slow/censored networks where the unit stays
+  `active`/`activating` past `PROXYROAD_START_WAIT_SEC`, ProxyRoad reports a
+  soft "still starting" notice instead of stopping the service; full startup
+  logs are saved to `/var/log/proxyroad-hiddify-lastlog.txt`.
+- **Re-install & Tor bridge normalization**:
+  Re-running **Install & Configure** prompts before re-downloading an already
+  installed Hiddify Core binary or updating installed `tor`/`obfs4proxy`
+  packages (default **No** reuses the existing installation). Manual Tor bridge
+  lines accept an optional `Bridge ` prefix, IPv4, bracketed IPv6 (`[...]`),
+  and hostnames, and are normalized with `Bridge ` before writing `torrc`.
 
 
 ---
@@ -230,7 +244,12 @@ samples per node; the median latency and success rate are stored in
   User-Agent رسمی `HiddifyNext/4.0.0` دریافت می‌شود، صفحات HTML یا پاسخ‌های
   خالی پیش از ساخت سرویس رد می‌شوند، خروجی با `hiddify-core parse` به JSON
   استاندارد تبدیل و در `/var/lib/proxyroad/hiddify/active-config` ذخیره می‌شود
-  و پس از راه‌اندازی تا ۱۵ ثانیه بازشدن پورت بررسی می‌گردد.
+  و پس از راه‌اندازی با زمان انتظار قابل‌تنظیم (`PROXYROAD_START_WAIT_SEC`، پیش‌فرض ۶۰ ثانیه) بررسی می‌گردد.
+- **پرهیز از دانلود تکراری** — اگر هسته هیدیفای یا تور از قبل نصب باشند، بخش
+  **Install & Configure** پیش از دانلود/به‌روزرسانی سؤال می‌پرسد (پیش‌فرض **خیر** نسخه موجود را حفظ می‌کند).
+- **پشتیبانی انعطاف‌پذیر از بریج‌های تور** — ورود دستی بریج‌های `obfs4`،
+  `snowflake` و `webtunnel` چه با پیشوند `Bridge ` و چه بدون آن، همراه با
+  آدرس‌های IPv4، IPv6 داخل کروشه (`[...]`) و نام دامنه پذیرفته و به‌صورت استاندارد در `torrc` ثبت می‌شود.
 - **تست سرعت هر نود** — هر کانفیگ به نودهای تک‌تک شکسته می‌شود (حداکثر **۳
   probe هم‌زمان**، پوشه کاری ایزوله و با پاک‌سازی خودکار)، میانه تأخیر و نرخ
   موفقیت اندازه‌گیری و در `index.json` ذخیره می‌شود.
@@ -317,6 +336,7 @@ proxyroad uninstall      [--full]
 | متغیر | پیش‌فرض | کاربرد |
 | :--- | :--- | :--- |
 | `PROXYROAD_TOR_WAIT_SEC` | `90` | حداکثر انتظار برای bootstrap تور قبل از هشدار |
+| `PROXYROAD_START_WAIT_SEC` | `60` | حداکثر انتظار برای آماده‌شدن هیدیفای‌کور (پورت یا TUN) |
 | `PROXYROAD_TEST_URL` | `https://www.gstatic.com/generate_204` | آدرس هدف تست نودها |
 | `PROXYROAD_TEST_TIMEOUT` | `5` | مهلت هر probe (ثانیه) |
 | `PROXYROAD_SKIP_EGRESS` | `0` | با `1` بررسی IP خروجی در دیاگنوستیک غیرفعال می‌شود |
@@ -365,6 +385,13 @@ snapshotهای `/var/backups/proxyroad` و گزارش عملیات عمداً ح
   در نبود `SSH_CONNECTION`، در صورت نبودن `/etc/proxyroad/ssh-client-ip`، IP
   مدیریتی به‌صورت اختیاری پرسیده می‌شود و خالی گذاشتن آن حالت TUN را بدون خطا
   لغو می‌کند تا بتوانید از حالت پروکسی محلی استفاده کنید.
+
+
+  در حالت `--tun`، هسته هیدیفای به‌جای پورت TCP محلی، رابط `tun0` و Clash API (`127.0.0.1:16756`) را بالا می‌آورد؛ همچنین اگر در شبکه‌های کند سرویس پس از `PROXYROAD_START_WAIT_SEC` همچنان در حال راه‌اندازی باشد، به‌جای توقف سرویس پیام راهنما نمایش داده می‌شود و گزارش کامل در `/var/log/proxyroad-hiddify-lastlog.txt` ذخیره می‌گردد.
+- **حفظ نسخه موجود و نرمال‌سازی بریج تور**:
+  در اجرای مجدد **Install & Configure** برای هیدیفای یا تور، پیش از دانلود
+  نسخه جدید تأیید گرفته می‌شود (پیش‌فرض **خیر**). خطوط بریج دستی بدون نیاز
+  به نوشتن `Bridge ` در ابتدا و با پشتیبانی از IPv6 کروشه‌دار (`[...]`) پذیرفته می‌شوند.
 
 
 ## 📜 License
