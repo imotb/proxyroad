@@ -6,7 +6,7 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 
 APP="proxyroad"
-PROXYROAD_VERSION="2.0.2"
+PROXYROAD_VERSION="2.0.3"
 ETC="/etc/proxyroad"
 STATE="/var/lib/proxyroad"
 LOG="/var/log/proxyroad.log"
@@ -137,6 +137,7 @@ Options:
 
 Environment Variables:
   PROXYROAD_TOR_WAIT_SEC     Max seconds to wait for Tor bootstrap (default: 90)
+  PROXYROAD_START_WAIT_SEC   Max seconds to wait for Hiddify readiness (default: 60)
   PROXYROAD_TEST_URL         Probe URL for per-node latency tests
   PROXYROAD_TEST_TIMEOUT     Per-probe timeout seconds (default: 5)
   PROXYROAD_SKIP_EGRESS      Set to 1 to skip external IP checks in status
@@ -372,28 +373,81 @@ verify_hiddify_cli(){
   info "Verified CLI contract: $(head -n1 <<< "$ver_out")"
   return 0
 }
+hiddify_is_ready(){
+  local mode="$1" port="$2"
+  systemctl is-active --quiet "$HIDDIFY_UNIT" 2>/dev/null || return 1
+  if [[ "$mode" == "3" ]]; then
+    if port_in_use "$port"; then
+      return 0
+    fi
+    ip -brief link show 2>/dev/null | grep -qE '^tun[0-9]+' && { port_in_use 16756 || port_in_use 17078; }
+    return $?
+  fi
+  port_in_use "$port"
+}
+capture_hiddify_failure_log(){
+  local start_ts="$1" lastlog="/var/log/proxyroad-hiddify-lastlog.txt" full_log="" filtered=""
+  full_log=$(journalctl -u "$HIDDIFY_UNIT" --since "$start_ts" --no-pager 2>/dev/null || true)
+  if [[ -z "$full_log" ]]; then
+    full_log=$(journalctl -u "$HIDDIFY_UNIT" -n 200 --no-pager 2>/dev/null || true)
+  fi
+  {
+    printf '=== ProxyRoad Hiddify Log (%s) ===\n' "$(date -Is)"
+    printf '%s\n' "$full_log"
+  } >> "$lastlog"
+  chmod 600 "$lastlog" 2>/dev/null || true
+  filtered=$(printf '%s\n' "$full_log" \
+    | grep -vE '\[timing\]|^$' \
+    | grep -iE 'error|fail|fatal|panic|denied|refused|timeout|listen|bind|tun|dns' \
+    | tail -n 20 || true)
+  if [[ -z "$filtered" ]]; then
+    filtered=$(printf '%s\n' "$full_log" | tail -n 15 || true)
+  fi
+  printf '%s\n' "$filtered"
+}
 install_hiddify(){
-  local arch installer core mode port prepared_tmp url_tmp boot_enable=0 rc=0 pre_line="" svc_security="" run_config=""
+  local arch installer core="" core_ver="" need_install=1 mode port prepared_tmp url_tmp boot_enable=0 rc=0 pre_line="" svc_security="" run_config=""
   case "$(uname -m)" in x86_64) arch=amd64;; aarch64|arm64) arch=arm64;; armv7l) arch=armv7;; *) msg "Unsupported Architecture" "Unsupported CPU architecture: $(uname -m)"; return 0;; esac
-  info "Installing Hiddify Core ($arch) using the official upstream installer..."
-  installer=$(mktemp)
-  if ! curl -fL --proto '=https' --tlsv1.2 --max-time 60 https://raw.githubusercontent.com/hiddify/hiddify-core/main/installer.sh -o "$installer"; then
-    rm -f "$installer"
-    msg "Download Failed" "Could not download the upstream Hiddify Core installer."
-    return 0
-  fi
-  if ! bash "$installer"; then
-    rm -f "$installer"
-    msg "Installation Failed" "The upstream Hiddify Core installer returned an error."
-    return 0
-  fi
-  rm -f "$installer"
   core=$(find_hiddify_core || true)
-  if [[ -z "$core" ]]; then
-    msg "Binary Not Found" "hiddify-core binary was not found after upstream installation."
-    return 0
+  if [[ -n "$core" ]] && verify_hiddify_cli "$core"; then
+    core_ver=$("$core" version 2>/dev/null | head -n1 || true)
+    if ! confirm_no "Hiddify Core Already Installed" \
+      "An hiddify-core binary is already installed:\n$core (${core_ver:-unknown version})\n\nDownload and install the latest version from upstream?\n\nChoose NO to keep the existing version and continue."; then
+      need_install=0
+      info "Keeping existing hiddify-core: ${core_ver:-$core}"
+    fi
+  else
+    core=""
   fi
-  verify_hiddify_cli "$core" || return 0
+  if (( need_install == 1 )); then
+    info "Installing Hiddify Core ($arch) using the official upstream installer..."
+    installer=$(mktemp)
+    if ! curl -fL --proto '=https' --tlsv1.2 --max-time 60 https://raw.githubusercontent.com/hiddify/hiddify-core/main/installer.sh -o "$installer"; then
+      rm -f "$installer"
+      if [[ -n "$core" ]]; then
+        warn "Could not download the upstream Hiddify Core installer; continuing with existing $core."
+      else
+        msg "Download Failed" "Could not download the upstream Hiddify Core installer."
+        return 0
+      fi
+    elif ! bash "$installer"; then
+      rm -f "$installer"
+      if [[ -n "$core" ]]; then
+        warn "The upstream Hiddify Core installer failed; continuing with existing $core."
+      else
+        msg "Installation Failed" "The upstream Hiddify Core installer returned an error."
+        return 0
+      fi
+    else
+      rm -f "$installer"
+      core=$(find_hiddify_core || true)
+      if [[ -z "$core" ]]; then
+        msg "Binary Not Found" "hiddify-core binary was not found after upstream installation."
+        return 0
+      fi
+      verify_hiddify_cli "$core" || return 0
+    fi
+  fi
   prepared_tmp=$(mktemp)
   url_tmp=$(mktemp)
   if ! acquire_validated_hiddify_config "$prepared_tmp" "$url_tmp"; then
@@ -548,26 +602,62 @@ EOF
   else
     systemctl disable "$HIDDIFY_UNIT" >/dev/null 2>&1 || true
   fi
+  local start_ts
+  start_ts=$(date '+%Y-%m-%d %H:%M:%S')
   if ! systemctl restart "$HIDDIFY_UNIT"; then
     local svc_log=""
-    svc_log=$(journalctl -u "$HIDDIFY_UNIT" -n 30 --no-pager 2>&1 || true)
+    svc_log=$(capture_hiddify_failure_log "$start_ts")
+    systemctl stop "$HIDDIFY_UNIT" 2>/dev/null || true
+    systemctl reset-failed "$HIDDIFY_UNIT" 2>/dev/null || true
+    log "hiddify systemctl restart failed (mode=$mode port=$port)"
     printf '%s\n' "$svc_log" >&2
-    msg "Service Start Failed" "$HIDDIFY_UNIT failed to start.\n\nLog:\n${svc_log}"
+    msg "Service Start Failed" "$HIDDIFY_UNIT failed to start.\n\nFiltered log:\n${svc_log:-No log entries available.}\n\nFull log saved to: /var/log/proxyroad-hiddify-lastlog.txt"
     return 0
   fi
-  local port_ready=0 i svc_log=""
-  info "Waiting for $HIDDIFY_UNIT to listen on 127.0.0.1:$port (up to 15s)..."
-  for ((i=0; i<30; i++)); do
-    if systemctl is-active --quiet "$HIDDIFY_UNIT" 2>/dev/null && port_in_use "$port"; then
+  local start_wait="${PROXYROAD_START_WAIT_SEC:-60}"
+  if [[ ! "$start_wait" =~ ^[0-9]+$ ]] || (( start_wait < 1 )); then
+    start_wait=60
+  fi
+  local max_polls=$(( start_wait * 2 ))
+  local port_ready=0 i g elapsed=0 svc_log="" svc_state="" sub_state="" n_restarts=0
+  info "Waiting for $HIDDIFY_UNIT readiness (up to ${start_wait}s)..."
+  for ((i=1; i<=max_polls; i++)); do
+    if hiddify_is_ready "$mode" "$port"; then
       port_ready=1
+      elapsed=$(( (i + 1) / 2 ))
       break
+    fi
+    if (( i % 20 == 0 )); then
+      info "Still waiting for $HIDDIFY_UNIT ($((i / 2))s/${start_wait}s)..."
     fi
     sleep 0.5
   done
   if (( port_ready == 0 )); then
-    svc_log=$(journalctl -u "$HIDDIFY_UNIT" -n 30 --no-pager 2>&1 || true)
-    warn "The config parsed, but $HIDDIFY_UNIT failed to listen on port $port within 15s."
-    msg "Hiddify Core Start Failed" "The config parsed but the core failed to start (port $port not listening after 15s).\n\nLog:\n${svc_log}"
+    for ((g=1; g<=10; g++)); do
+      if hiddify_is_ready "$mode" "$port"; then
+        port_ready=1
+        elapsed=$(( start_wait + (g + 1) / 2 ))
+        break
+      fi
+      sleep 0.5
+    done
+  fi
+  if (( port_ready == 0 )); then
+    svc_state=$(systemctl is-active "$HIDDIFY_UNIT" 2>/dev/null | head -n1 || true)
+    sub_state=$(systemctl show -p SubState --value "$HIDDIFY_UNIT" 2>/dev/null | head -n1 || true)
+    n_restarts=$(systemctl show -p NRestarts --value "$HIDDIFY_UNIT" 2>/dev/null | head -n1 || echo 0)
+    [[ "$n_restarts" =~ ^[0-9]+$ ]] || n_restarts=0
+    svc_log=$(capture_hiddify_failure_log "$start_ts")
+    log "hiddify start health check failed after ${start_wait}s (mode=$mode port=$port state=${svc_state:-unknown} sub=${sub_state:-unknown} restarts=$n_restarts)"
+    if [[ "$svc_state" == "failed" || "$svc_state" == "inactive" || "$svc_state" == "deactivating" || "$sub_state" == "auto-restart" ]] || (( n_restarts > 0 )); then
+      systemctl stop "$HIDDIFY_UNIT" 2>/dev/null || true
+      systemctl reset-failed "$HIDDIFY_UNIT" 2>/dev/null || true
+      warn "Hiddify failed to start (state=${svc_state:-unknown}). Full log saved to /var/log/proxyroad-hiddify-lastlog.txt."
+      msg "Hiddify Core Start Failed" "The config parsed, but Hiddify core failed to start (state: ${svc_state:-unknown}, port $port not ready).\n\nFiltered log:\n${svc_log:-No log entries available.}\n\nFull log saved to: /var/log/proxyroad-hiddify-lastlog.txt"
+      return 0
+    fi
+    warn "$HIDDIFY_UNIT is still starting after ${start_wait}s; keeping service running."
+    msg "Hiddify Still Starting" "The core is still starting (it can take a few minutes on slow or censored networks with large subscriptions). It will keep running.\n\nMonitor with:\njournalctl -u $HIDDIFY_UNIT -f\n\nFull log saved to: /var/log/proxyroad-hiddify-lastlog.txt"
     return 0
   fi
   if [[ "$mode" == 2 ]]; then
@@ -590,9 +680,12 @@ EOF
         /usr/local/bin/proxyroad-tun-rollback --now >/dev/null 2>&1 || true
       fi
     fi
+    ok "Hiddify TUN service configured and active after ${elapsed}s (Clash API 127.0.0.1:16756). Test: curl https://api.ipify.org"
+    msg "Hiddify Service Ready" "Hiddify TUN service ($HIDDIFY_UNIT) is active after ${elapsed}s (Clash API 127.0.0.1:16756).\n\nTest command:\ncurl https://api.ipify.org\n\nCheck status:\nsystemctl status $HIDDIFY_UNIT"
+  else
+    ok "Hiddify service configured and listening on 127.0.0.1:$port after ${elapsed}s. Test: curl -x socks5h://127.0.0.1:$port https://api.ipify.org"
+    msg "Hiddify Service Ready" "Hiddify service ($HIDDIFY_UNIT) is active and listening on 127.0.0.1:$port after ${elapsed}s.\n\nTest command:\ncurl -x socks5h://127.0.0.1:$port https://api.ipify.org\n\nCheck status:\nsystemctl status $HIDDIFY_UNIT"
   fi
-  ok "Hiddify service configured and listening on 127.0.0.1:$port. Test: curl -x socks5h://127.0.0.1:$port https://api.ipify.org"
-  msg "Hiddify Service Ready" "Hiddify service ($HIDDIFY_UNIT) is active and listening on 127.0.0.1:$port.\n\nTest command:\ncurl -x socks5h://127.0.0.1:$port https://api.ipify.org\n\nCheck status:\nsystemctl status $HIDDIFY_UNIT"
 }
 choose_hiddify_input(){
   local dest=$1 choice url idx tmp
@@ -662,8 +755,71 @@ choose_hiddify_input(){
   esac
   chmod 600 "$dest"
 }
+normalize_bridge_line(){
+  local raw="$1" clean="" tok="" transport="" hostport="" host="" port="" fp=""
+  local has_cert=0 has_url=0
+  local -a tokens=() params=()
+  clean="${raw//$'\r'/ }"
+  clean="${clean//$'\t'/ }"
+  local IFS=' '
+  read -r -a tokens <<< "$clean"
+  (( ${#tokens[@]} >= 3 )) || return 1
+  if [[ "${tokens[0],,}" == "bridge" ]]; then
+    tokens=("${tokens[@]:1}")
+  fi
+  (( ${#tokens[@]} >= 3 )) || return 1
+  transport="${tokens[0],,}"
+  case "$transport" in
+    obfs4|snowflake|webtunnel) ;;
+    *) return 1 ;;
+  esac
+  hostport="${tokens[1]}"
+  if [[ "$hostport" =~ ^\[([0-9a-fA-F:]+)\]:([0-9]+)$ ]]; then
+    host="[${BASH_REMATCH[1]}]"
+    port="${BASH_REMATCH[2]}"
+    [[ "${BASH_REMATCH[1]}" == *:* ]] || return 1
+  elif [[ "$hostport" =~ ^([a-zA-Z0-9.-]+):([0-9]+)$ ]]; then
+    host="${BASH_REMATCH[1]}"
+    port="${BASH_REMATCH[2]}"
+    [[ "$host" != .* && "$host" != *. && "$host" != *..* ]] || return 1
+    if [[ "$host" =~ ^[0-9.]+$ ]]; then
+      [[ "$host" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+      local o
+      for o in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"; do
+        (( 10#$o >= 0 && 10#$o <= 255 )) || return 1
+      done
+    fi
+  else
+    return 1
+  fi
+  [[ "$port" =~ ^[0-9]{1,5}$ ]] || return 1
+  (( 10#$port >= 1 && 10#$port <= 65535 )) || return 1
+  fp="${tokens[2]}"
+  [[ "$fp" =~ ^[0-9A-Fa-f]{40}$ ]] || return 1
+  if (( ${#tokens[@]} > 3 )); then
+    params=("${tokens[@]:3}")
+    for tok in "${params[@]}"; do
+      if [[ "$tok" == cert=* && ${#tok} -gt 5 ]]; then
+        has_cert=1
+      elif [[ "$tok" =~ ^url=https?://[^[:space:]]+ ]]; then
+        has_url=1
+      fi
+    done
+  fi
+  case "$transport" in
+    obfs4) (( has_cert == 1 )) || return 1 ;;
+    webtunnel) (( has_url == 1 )) || return 1 ;;
+    snowflake) ;;
+  esac
+  local out="Bridge $transport ${host}:${port} $fp"
+  if (( ${#params[@]} > 0 )); then
+    out+=" ${params[*]}"
+  fi
+  printf '%s\n' "$out"
+}
 extract_triplebit_obfs4(){
-  local src="$1" out="$2"
+  local src="$1" out="$2" raw_tmp="" line="" norm=""
+  raw_tmp=$(mktemp)
   sed -e 's/&amp;/\&/g; s/&lt;/</g; s/&gt;/>/g; s/&quot;/"/g; s/&#39;/\x27/g; s/&#x27;/\x27/g' \
       -e 's/<[^>]*>/\n/g' "$src" \
     | awk '
@@ -677,20 +833,18 @@ extract_triplebit_obfs4(){
           print line
         }
       }
-    ' > "$out"
+    ' > "$raw_tmp"
+  : > "$out"
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    if norm=$(normalize_bridge_line "$line"); then
+      grep -Fxq -- "$norm" "$out" 2>/dev/null || printf '%s\n' "$norm" >> "$out"
+    fi
+  done < "$raw_tmp"
+  rm -f "$raw_tmp"
 }
 validate_tor_bridge_line(){
-  local line="$1"
-  if [[ "$line" =~ ^Bridge[[:space:]]+obfs4[[:space:]]+[^[:space:]]+:[0-9]+[[:space:]]+[0-9A-Fa-f]{40}([[:space:]]|$) ]]; then
-    [[ "$line" == *"cert="* ]] && return 0
-    return 1
-  elif [[ "$line" =~ ^Bridge[[:space:]]+snowflake[[:space:]]+[^[:space:]]+:[0-9]+[[:space:]]+[0-9A-Fa-f]{40}([[:space:]]|$) ]]; then
-    return 0
-  elif [[ "$line" =~ ^Bridge[[:space:]]+webtunnel[[:space:]]+[^[:space:]]+:[0-9]+[[:space:]]+[0-9A-Fa-f]{40}([[:space:]]|$) ]]; then
-    [[ "$line" =~ url=https?:// ]] && return 0
-    return 1
-  fi
-  return 1
+  normalize_bridge_line "$1" >/dev/null
 }
 find_transport_bin(){
   local transport="$1" b
@@ -739,24 +893,26 @@ ensure_tor_transport(){
   find_transport_bin "$transport"
 }
 manual_bridge_entry(){
-  local out="$1" filter="${2:-any}" line
-  msg "Manual Bridge Input" "Next, paste bridge lines one at a time (${filter} transport). Enter a blank line to finish. Use trusted bridge sources only."
+  local out="$1" filter="${2:-any}" line norm="" norm_tr=""
+  msg "Manual Bridge Input" "Next, paste bridge lines one at a time (${filter} transport). The leading 'Bridge ' prefix is optional, and IPv4, bracketed IPv6 ([...]), and hostnames are accepted. Enter a blank line to finish. Use trusted bridge sources only."
   while true; do
     line=$(input "Bridge Line" "Paste one Tor bridge line (blank to finish):" "") || break
     line="${line#"${line%%[![:space:]]*}"}"
     line="${line%"${line##*[![:space:]]}"}"
     [[ -z "$line" ]] && break
-    if ! validate_tor_bridge_line "$line"; then
-      warn "Invalid bridge line format (expected 'Bridge obfs4|snowflake|webtunnel <host:port> <40-hex-fp> ...')."
-      msg "Invalid Bridge Line" "Expected format:\n- Bridge obfs4 <ip:port> <40-hex-fp> cert=... iat-mode=...\n- Bridge snowflake <ip:port> <40-hex-fp> ...\n- Bridge webtunnel <ip:port> <40-hex-fp> url=https://..."
+    if ! norm=$(normalize_bridge_line "$line"); then
+      warn "Invalid bridge line format (expected '[Bridge] obfs4|snowflake|webtunnel <host:port> <40-hex-fp> ...')."
+      msg "Invalid Bridge Line" "Expected format ('Bridge ' prefix is optional; IPv6 [...] and hostnames are accepted):\n- [Bridge] obfs4 <ip_or_[ipv6]_or_host:port> <40-hex-fp> cert=... [iat-mode=...]\n- [Bridge] snowflake <ip_or_[ipv6]_or_host:port> <40-hex-fp> ...\n- [Bridge] webtunnel <ip_or_[ipv6]_or_host:port> <40-hex-fp> url=https://..."
       continue
     fi
-    if [[ "$filter" != "any" && "$line" != "Bridge ${filter} "* ]]; then
-      msg "Transport Mismatch" "Expected a '${filter}' bridge line."
+    norm_tr="${norm#Bridge }"
+    norm_tr="${norm_tr%% *}"
+    if [[ "$filter" != "any" && "$norm_tr" != "$filter" ]]; then
+      msg "Transport Mismatch" "Expected a '${filter}' bridge line (got '${norm_tr}')."
       continue
     fi
-    if ! grep -Fxq -- "$line" "$out" 2>/dev/null; then
-      printf '%s\n' "$line" >> "$out"
+    if ! grep -Fxq -- "$norm" "$out" 2>/dev/null; then
+      printf '%s\n' "$norm" >> "$out"
     fi
   done
   [[ -s "$out" ]]
@@ -826,11 +982,25 @@ wait_for_tor_bootstrap(){
   return 0
 }
 install_tor(){
-  local mode choice bridges tmp tmp_bridges count tor_port ctrl_port start_ts wait_rc=0
-  info "Installing Tor daemon and transport support..."
-  if ! apt-get install -y tor obfs4proxy; then
-    msg "Install Failed" "Failed to install tor / obfs4proxy packages."
-    return 0
+  local mode choice bridges tmp tmp_bridges count tor_port ctrl_port start_ts wait_rc=0 tor_ver="" need_tor_install=1
+  if have tor && dpkg-query -W -f='${Status}\n' tor 2>/dev/null | grep -q 'install ok installed'; then
+    tor_ver=$(dpkg-query -W -f='${Version}\n' tor 2>/dev/null || true)
+    if ! confirm_no "Tor Already Installed" \
+      "Tor is already installed (package version: ${tor_ver:-unknown}).\n\nUpdate Tor packages (tor, obfs4proxy) to the latest versions?\n\nChoose NO to keep the existing versions and continue."; then
+      need_tor_install=0
+      info "Keeping existing Tor package (${tor_ver:-unknown})."
+    fi
+  fi
+  if (( need_tor_install == 1 )); then
+    info "Installing Tor daemon and transport support..."
+    if ! apt-get install -y tor obfs4proxy; then
+      if have tor && dpkg-query -W -f='${Status}\n' tor 2>/dev/null | grep -q 'install ok installed'; then
+        warn "Tor package update failed; continuing with existing versions."
+      else
+        msg "Install Failed" "Failed to install tor / obfs4proxy packages."
+        return 0
+      fi
+    fi
   fi
   mkdir -p "$ETC/tor"
   bridges="$ETC/tor/bridges.txt"
@@ -1407,13 +1577,19 @@ config_set_active(){
     chmod 600 "$STATE/hiddify/active-config"
     if systemctl is-active --quiet "$HIDDIFY_UNIT" 2>/dev/null; then
       if systemctl restart "$HIDDIFY_UNIT"; then
-        local act_port="" i
+        local act_port="" act_mode="1" act_wait="${PROXYROAD_START_WAIT_SEC:-5}" act_polls i
+        if [[ ! "$act_wait" =~ ^[0-9]+$ ]] || (( act_wait < 1 )); then
+          act_wait=5
+        fi
+        (( act_wait > 5 )) && act_wait=5
+        act_polls=$(( act_wait * 2 ))
         if [[ -r "$STATE/hiddify-start.sh" ]]; then
           act_port=$(grep -oE -- '--in-proxy-port [^ ]+' "$STATE/hiddify-start.sh" | awk '{print $2; exit}' || true)
+          grep -q -- '--tun' "$STATE/hiddify-start.sh" && act_mode="3"
         fi
         if [[ -n "$act_port" ]]; then
-          for ((i=0; i<10; i++)); do
-            port_in_use "$act_port" && break
+          for ((i=0; i<act_polls; i++)); do
+            hiddify_is_ready "$act_mode" "$act_port" && break
             sleep 0.5
           done
         fi
