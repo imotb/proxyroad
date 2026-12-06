@@ -6,7 +6,7 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 
 APP="proxyroad"
-PROXYROAD_VERSION="2.0.1"
+PROXYROAD_VERSION="2.0.2"
 ETC="/etc/proxyroad"
 STATE="/var/lib/proxyroad"
 LOG="/var/log/proxyroad.log"
@@ -26,6 +26,8 @@ SUB_INDEX="$SUB_DIR/index.json"
 SUB_TIMER="proxyroad-sub-update.timer"
 SUB_SERVICE="proxyroad-sub-update.service"
 HIDDIFY_UNIT="proxyroad-hiddify.service"
+HIDDIFY_UA="HiddifyNext/4.0.0(linux) like ClashMeta v2ray sing-box"
+LAST_CONFIG_ERROR=""
 TOR_UNIT="proxyroad-tor.service"
 TOR_DATA="/var/lib/tor-proxyroad"
 TORRC="$TOR_DATA/torrc"
@@ -371,7 +373,7 @@ verify_hiddify_cli(){
   return 0
 }
 install_hiddify(){
-  local arch installer core mode port config boot_enable=0 rc=0 pre_line="" svc_security="" run_config=""
+  local arch installer core mode port prepared_tmp url_tmp boot_enable=0 rc=0 pre_line="" svc_security="" run_config=""
   case "$(uname -m)" in x86_64) arch=amd64;; aarch64|arm64) arch=arm64;; armv7l) arch=armv7;; *) msg "Unsupported Architecture" "Unsupported CPU architecture: $(uname -m)"; return 0;; esac
   info "Installing Hiddify Core ($arch) using the official upstream installer..."
   installer=$(mktemp)
@@ -392,14 +394,19 @@ install_hiddify(){
     return 0
   fi
   verify_hiddify_cli "$core" || return 0
-  config="$ETC/hiddify-links.txt"
-  choose_hiddify_input "$config" || return 0
+  prepared_tmp=$(mktemp)
+  url_tmp=$(mktemp)
+  if ! acquire_validated_hiddify_config "$prepared_tmp" "$url_tmp"; then
+    rm -f "$prepared_tmp" "$url_tmp"
+    return 0
+  fi
   mode=$(menu "Hiddify Routing Mode" "Choose how Hiddify should handle server traffic:" \
     "1" "Local proxy only (recommended first run)" \
     "2" "Shell proxy environment (login shells)" \
-    "3" "System-wide VPN / TUN (advanced; SSH safeguards)") || return 0
-  port=$(input "Local Proxy Port" "Enter local mixed HTTP/SOCKS5 port:" "12334") || return 0
+    "3" "System-wide VPN / TUN (advanced; SSH safeguards)") || { rm -f "$prepared_tmp" "$url_tmp"; return 0; }
+  port=$(input "Local Proxy Port" "Enter local mixed HTTP/SOCKS5 port:" "12334") || { rm -f "$prepared_tmp" "$url_tmp"; return 0; }
   if [[ ! "$port" =~ ^[0-9]+$ ]] || ((port<=1023 || port>=65536)); then
+    rm -f "$prepared_tmp" "$url_tmp"
     msg "Invalid Port" "Port must be an integer between 1024 and 65535."
     return 0
   fi
@@ -409,6 +416,7 @@ install_hiddify(){
       existing_port=$(grep -oE -- '--in-proxy-port [^ ]+' "$STATE/hiddify-start.sh" | awk '{print $2}' || true)
     fi
     if ! { [[ "$existing_port" == "$port" ]] && systemctl is-active --quiet "$HIDDIFY_UNIT" 2>/dev/null; }; then
+      rm -f "$prepared_tmp" "$url_tmp"
       msg "Port In Use" "Port $port is already in use on this host."
       return 0
     fi
@@ -418,28 +426,45 @@ install_hiddify(){
     1|2) ;;
     3)
       if [[ ! -c /dev/net/tun ]] && ! modprobe tun 2>/dev/null; then
+        rm -f "$prepared_tmp" "$url_tmp"
         msg "TUN Unavailable" "TUN device (/dev/net/tun) is unavailable on this host."
         return 0
       fi
-      local sship
-      sship=${SSH_CONNECTION%% *}
+      local sship="${SSH_CONNECTION:-}"
+      sship=${sship%% *}
       if [[ -z "$sship" ]]; then
-        sship=$(input "SSH Client IP" "Enter the management client IPv4 address to protect:" "") || return 0
+        # Non-SSH session: reuse stored management IP if present, otherwise prompt.
+        if [[ -r "$ETC/ssh-client-ip" ]]; then
+          sship=$(tr -d '[:space:]' < "$ETC/ssh-client-ip" 2>/dev/null || true)
+        fi
+        if [[ -z "$sship" ]]; then
+          sship=$(input "SSH Client IP" "No SSH session detected. This IP protects an SSH session from TUN lockout and is optional in a console session.\n\nEnter management client IPv4/IPv6 to protect (leave blank to skip TUN):" "") || { rm -f "$prepared_tmp" "$url_tmp"; return 0; }
+          sship="${sship//[[:space:]]/}"
+          if [[ -z "$sship" ]]; then
+            rm -f "$prepared_tmp" "$url_tmp"
+            warn "TUN mode cancelled (no SSH client IP)."
+            msg "TUN Cancelled" "No SSH client IP provided; TUN mode was skipped. In a local console session without SSH, you can use Local proxy mode instead."
+            return 0
+          fi
+        fi
       fi
-      if [[ ! "$sship" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-        msg "Invalid IP" "A valid SSH client IPv4 address is required."
+      sship="${sship//[[:space:]]/}"
+      if [[ ! "$sship" =~ ^(([0-9]{1,3}\.){3}[0-9]{1,3}|([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4})$ ]]; then
+        rm -f "$prepared_tmp" "$url_tmp"
+        msg "Invalid IP" "A valid SSH client IPv4 or IPv6 address is required (got: '$sship'). This IP protects SSH access from TUN route lockout."
         return 0
       fi
       if ! ip route get "$sship" >/dev/null 2>&1; then
+        rm -f "$prepared_tmp" "$url_tmp"
         msg "Unreachable SSH IP" "No current route to SSH client IP $sship."
         return 0
       fi
       if have docker && docker ps -q | grep -q .; then
-        confirm "Docker Warning" "Docker containers are running. TUN routing may affect their egress. Continue?" || return 0
+        confirm "Docker Warning" "Docker containers are running. TUN routing may affect their egress. Continue?" || { rm -f "$prepared_tmp" "$url_tmp"; return 0; }
       fi
-      confirm "TUN Safety" "Hiddify TUN can change the default route. A temporary rollback timer will stop Hiddify after 120 seconds unless you confirm connectivity. Continue?" || return 0
+      confirm "TUN Safety" "Hiddify TUN can change the default route. A temporary rollback timer will stop Hiddify after 120 seconds unless you confirm connectivity. Continue?" || { rm -f "$prepared_tmp" "$url_tmp"; return 0; }
       confirm_no "Start TUN at Boot?" "Start Hiddify TUN automatically at boot?\n\nDefault is NO (recommended). Enabling TUN at boot can lock out SSH if routes fail after reboot." || rc=$?
-      if (( rc == 0 )); then boot_enable=1; elif (( rc == 255 )); then return 0; fi
+      if (( rc == 0 )); then boot_enable=1; elif (( rc == 255 )); then rm -f "$prepared_tmp" "$url_tmp"; return 0; fi
       printf '%s\n' "$sship" > "$ETC/ssh-client-ip"
       chmod 600 "$ETC/ssh-client-ip"
       cat > "$STATE/hiddify-tun-pre.sh" <<EOF
@@ -447,23 +472,31 @@ install_hiddify(){
 set -euo pipefail
 [[ -r "$ETC/ssh-client-ip" ]] || { echo "Missing $ETC/ssh-client-ip"; exit 1; }
 sship=\$(tr -d '[:space:]' < "$ETC/ssh-client-ip")
-[[ "\$sship" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || { echo "Invalid SSH client IP: \$sship"; exit 1; }
+[[ "\$sship" =~ ^(([0-9]{1,3}\.){3}[0-9]{1,3}|([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4})$ ]] || { echo "Invalid SSH client IP: \$sship"; exit 1; }
 ip route get "\$sship" >/dev/null 2>&1 || { echo "No route to SSH client IP \$sship; refusing to apply TUN"; exit 1; }
 EOF
       chmod 700 "$STATE/hiddify-tun-pre.sh"
       pre_line="ExecStartPre=$STATE/hiddify-tun-pre.sh"
       install_tun_rollback_cmd
       ;;
-    *) return 0;;
+    *) rm -f "$prepared_tmp" "$url_tmp"; return 0;;
   esac
   if [[ "$mode" != "3" ]]; then
     rc=0
     confirm "Start at Boot?" "Enable $HIDDIFY_UNIT to start automatically at boot?" || rc=$?
-    if (( rc == 0 )); then boot_enable=1; elif (( rc == 255 )); then return 0; fi
+    if (( rc == 0 )); then boot_enable=1; elif (( rc == 255 )); then rm -f "$prepared_tmp" "$url_tmp"; return 0; fi
+  fi
+  cp "$prepared_tmp" "$ETC/hiddify-links.txt"
+  chmod 600 "$ETC/hiddify-links.txt"
+  if [[ -s "$url_tmp" ]]; then
+    mv "$url_tmp" "$ETC/hiddify-source-url"
+    chmod 600 "$ETC/hiddify-source-url"
+  else
+    rm -f "$url_tmp" "$ETC/hiddify-source-url"
   fi
   if [[ "$mode" == "3" ]]; then
     install -d -o root -g root -m 700 "$STATE/hiddify"
-    cp "$config" "$STATE/hiddify/active-config"
+    mv "$prepared_tmp" "$STATE/hiddify/active-config"
     chmod 600 "$STATE/hiddify/active-config"
     run_config="$STATE/hiddify/active-config"
     args=(run -c "$run_config" --in-proxy-port "$port" --tun)
@@ -472,7 +505,7 @@ EOF
     id -u proxyroad-core >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin proxyroad-core
     chmod 711 "$STATE"
     install -d -o proxyroad-core -g proxyroad-core -m 700 "$STATE/hiddify"
-    cp "$config" "$STATE/hiddify/active-config"
+    mv "$prepared_tmp" "$STATE/hiddify/active-config"
     chown proxyroad-core:proxyroad-core "$STATE/hiddify/active-config"
     chmod 600 "$STATE/hiddify/active-config"
     run_config="$STATE/hiddify/active-config"
@@ -516,8 +549,25 @@ EOF
     systemctl disable "$HIDDIFY_UNIT" >/dev/null 2>&1 || true
   fi
   if ! systemctl restart "$HIDDIFY_UNIT"; then
-    journalctl -u "$HIDDIFY_UNIT" -n 30 --no-pager || true
-    msg "Service Start Failed" "$HIDDIFY_UNIT failed to start. Check journalctl -u $HIDDIFY_UNIT."
+    local svc_log=""
+    svc_log=$(journalctl -u "$HIDDIFY_UNIT" -n 30 --no-pager 2>&1 || true)
+    printf '%s\n' "$svc_log" >&2
+    msg "Service Start Failed" "$HIDDIFY_UNIT failed to start.\n\nLog:\n${svc_log}"
+    return 0
+  fi
+  local port_ready=0 i svc_log=""
+  info "Waiting for $HIDDIFY_UNIT to listen on 127.0.0.1:$port (up to 15s)..."
+  for ((i=0; i<30; i++)); do
+    if systemctl is-active --quiet "$HIDDIFY_UNIT" 2>/dev/null && port_in_use "$port"; then
+      port_ready=1
+      break
+    fi
+    sleep 0.5
+  done
+  if (( port_ready == 0 )); then
+    svc_log=$(journalctl -u "$HIDDIFY_UNIT" -n 30 --no-pager 2>&1 || true)
+    warn "The config parsed, but $HIDDIFY_UNIT failed to listen on port $port within 15s."
+    msg "Hiddify Core Start Failed" "The config parsed but the core failed to start (port $port not listening after 15s).\n\nLog:\n${svc_log}"
     return 0
   fi
   if [[ "$mode" == 2 ]]; then
@@ -541,7 +591,8 @@ EOF
       fi
     fi
   fi
-  ok "Hiddify service configured. Check: systemctl status $HIDDIFY_UNIT"
+  ok "Hiddify service configured and listening on 127.0.0.1:$port. Test: curl -x socks5h://127.0.0.1:$port https://api.ipify.org"
+  msg "Hiddify Service Ready" "Hiddify service ($HIDDIFY_UNIT) is active and listening on 127.0.0.1:$port.\n\nTest command:\ncurl -x socks5h://127.0.0.1:$port https://api.ipify.org\n\nCheck status:\nsystemctl status $HIDDIFY_UNIT"
 }
 choose_hiddify_input(){
   local dest=$1 choice url idx tmp
@@ -571,14 +622,11 @@ choose_hiddify_input(){
       url=${SOURCES[$((idx-1))]}
       confirm "Untrusted Public Config" "Download selected public configuration?\n$url\n\nIt may be offline, malicious, or unreliable." || return 1
       tmp=$(mktemp)
-      if ! curl -fL --proto '=https' --tlsv1.2 --max-time 45 "$url" -o "$tmp"; then
+      local dl_rc=0
+      fetch_subscription_body "$url" "$tmp" || dl_rc=$?
+      if (( dl_rc != 0 )); then
         rm -f "$tmp"
-        msg "Download Failed" "Failed to download public sample configuration from:\n$url"
-        return 1
-      fi
-      if [[ ! -s "$tmp" ]]; then
-        rm -f "$tmp"
-        msg "Empty Source" "Downloaded configuration source is empty."
+        msg "Download Failed" "Failed to download public sample configuration from:\n$url\n\n${LAST_CONFIG_ERROR:-}"
         return 1
       fi
       mv "$tmp" "$dest"
@@ -1078,6 +1126,8 @@ detect_config_type(){
     else
       echo "sing-box"
     fi
+  elif jq -e '.endpoints | type == "array"' "$file" >/dev/null 2>&1; then
+    echo "sing-box"
   elif grep -qE '^proxies:' "$file" 2>/dev/null; then
     echo "clash"
   elif grep -qE '^\[Interface\]' "$file" 2>/dev/null; then
@@ -1086,50 +1136,167 @@ detect_config_type(){
     echo "share-links"
   fi
 }
+fetch_subscription_body(){
+  local url="$1" out_body="$2" out_hdr="${3:-}" err_tmp="" curl_err=""
+  local -a curl_args=(-fsSL --proto '=http,https' --max-time 45 -A "$HIDDIFY_UA" -H "profile-update-interval: 24")
+  LAST_CONFIG_ERROR=""
+  [[ -n "$out_hdr" ]] && curl_args+=(-D "$out_hdr")
+  err_tmp=$(mktemp)
+  if ! curl "${curl_args[@]}" "$url" -o "$out_body" 2>"$err_tmp"; then
+    curl_err=$(tr '\r' ' ' < "$err_tmp" | head -n 3 || true)
+    rm -f "$err_tmp"
+    LAST_CONFIG_ERROR="${curl_err:-Failed to fetch subscription URL.}"
+    return 3
+  fi
+  rm -f "$err_tmp"
+  if [[ ! -s "$out_body" ]]; then
+    LAST_CONFIG_ERROR="Subscription URL returned an empty response body."
+    return 3
+  fi
+  if ! jq -e . "$out_body" >/dev/null 2>&1 && grep -qiE '(<html|<!doctype[[:space:]]+html)' "$out_body" 2>/dev/null; then
+    LAST_CONFIG_ERROR="The subscription URL returned an HTML web page instead of a proxy subscription."
+    return 4
+  fi
+  return 0
+}
 validate_config_with_core(){
-  local file="$1" out_json="$2" core ctype tmp_fetch="" parse_err=""
+  local file="$1" out_json="$2" out_url_file="${3:-}" core ctype tmp_fetch="" parse_target="" parse_err="" fetch_rc=0
+  LAST_CONFIG_ERROR=""
   core=$(find_hiddify_core || true)
   if [[ -z "$core" ]]; then
+    LAST_CONFIG_ERROR="hiddify-core binary is not installed."
     return 2
   fi
   ctype=$(detect_config_type "$file")
   if [[ "$ctype" == "subscription" ]]; then
     local url
-    url=$(head -n1 "$file" | tr -d '[:space:]')
+    url=$(head -n1 "$file" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
     tmp_fetch=$(mktemp)
-    if ! curl -fL --proto '=http,https' --max-time 30 "$url" -o "$tmp_fetch" 2>/dev/null || [[ ! -s "$tmp_fetch" ]]; then
+    fetch_subscription_body "$url" "$tmp_fetch" || fetch_rc=$?
+    if (( fetch_rc != 0 )); then
       rm -f "$tmp_fetch"
-      return 3
+      [[ -n "$LAST_CONFIG_ERROR" ]] && printf '%s\n' "$LAST_CONFIG_ERROR" >&2
+      return "$fetch_rc"
     fi
-    if ! parse_err=$("$core" parse "$tmp_fetch" -o "$out_json" 2>&1); then
-      rm -f "$tmp_fetch"
-      printf '%s\n' "$parse_err" >&2
-      return 1
+    parse_target="$tmp_fetch"
+    if [[ -n "$out_url_file" ]]; then
+      printf '%s\n' "$url" > "$out_url_file"
     fi
-    rm -f "$tmp_fetch"
   else
-    if ! parse_err=$("$core" parse "$file" -o "$out_json" 2>&1); then
-      printf '%s\n' "$parse_err" >&2
-      return 1
+    parse_target="$file"
+    if [[ -n "$out_url_file" ]]; then
+      : > "$out_url_file"
+    fi
+    if ! jq -e . "$parse_target" >/dev/null 2>&1 && grep -qiE '(<html|<!doctype[[:space:]]+html)' "$parse_target" 2>/dev/null; then
+      LAST_CONFIG_ERROR="The configuration content is an HTML web page, not a valid subscription."
+      printf '%s\n' "$LAST_CONFIG_ERROR" >&2
+      return 4
     fi
   fi
-  [[ -s "$out_json" ]] && jq -e '.outbounds | type == "array"' "$out_json" >/dev/null 2>&1
+  if ! parse_err=$("$core" parse "$parse_target" -o "$out_json" 2>&1); then
+    rm -f "$tmp_fetch"
+    LAST_CONFIG_ERROR="$parse_err"
+    printf '%s\n' "$parse_err" >&2
+    if grep -qiE 'HTML|web page' <<< "$parse_err"; then
+      return 4
+    fi
+    return 1
+  fi
+  rm -f "$tmp_fetch"
+  if [[ ! -s "$out_json" ]] || ! jq -e '(.outbounds | type == "array" and length > 0) or (.endpoints | type == "array" and length > 0)' "$out_json" >/dev/null 2>&1; then
+    LAST_CONFIG_ERROR="Parsed configuration contains no valid outbounds."
+    return 1
+  fi
+  return 0
+}
+prepare_active_config(){
+  local src_file="$1" out_cfg="$2" url_sidecar="${3:-}"
+  local tmp_parsed tmp_url="" rc=0 node_count=0
+  LAST_CONFIG_ERROR=""
+  if [[ ! -r "$src_file" || ! -s "$src_file" ]]; then
+    LAST_CONFIG_ERROR="Configuration source file is missing or empty."
+    return 1
+  fi
+  tmp_parsed=$(mktemp)
+  [[ -n "$url_sidecar" ]] && tmp_url=$(mktemp)
+  validate_config_with_core "$src_file" "$tmp_parsed" "$tmp_url" || rc=$?
+  if (( rc != 0 )); then
+    rm -f "$tmp_parsed" "$tmp_url"
+    return "$rc"
+  fi
+  node_count=$(jq '[(.outbounds // [])[]? | select((.type // "") as $t | ($t != "direct" and $t != "block" and $t != "dns" and $t != "selector" and $t != "urltest"))] + (.endpoints // []) | length' "$tmp_parsed" 2>/dev/null || echo 0)
+  if (( node_count == 0 )); then
+    rm -f "$tmp_parsed" "$tmp_url"
+    LAST_CONFIG_ERROR="Parsed configuration contains 0 proxy nodes."
+    return 1
+  fi
+  mkdir -p "$(dirname "$out_cfg")"
+  mv "$tmp_parsed" "$out_cfg"
+  chmod 600 "$out_cfg"
+  if [[ -n "$url_sidecar" ]]; then
+    if [[ -s "$tmp_url" ]]; then
+      mkdir -p "$(dirname "$url_sidecar")"
+      mv "$tmp_url" "$url_sidecar"
+      chmod 600 "$url_sidecar"
+    else
+      rm -f "$tmp_url" "$url_sidecar"
+    fi
+  fi
+  return 0
+}
+acquire_validated_hiddify_config(){
+  local out_prepared="$1" out_url="$2" raw_input rc=0
+  raw_input=$(mktemp)
+  if ! choose_hiddify_input "$raw_input"; then
+    rm -f "$raw_input"
+    return 1
+  fi
+  prepare_active_config "$raw_input" "$out_prepared" "$out_url" || rc=$?
+  rm -f "$raw_input"
+  if (( rc != 0 )); then
+    case "$rc" in
+      2)
+        msg "hiddify-core Missing" "hiddify-core binary was not found; cannot validate configuration. Install Hiddify Core first."
+        ;;
+      3)
+        msg "Subscription Fetch Failed" "Could not download the subscription URL (empty response, HTTP error, or network failure).\n\n${LAST_CONFIG_ERROR:-Check the subscription URL and connectivity.}"
+        ;;
+      4)
+        msg "Invalid Subscription (HTML)" "The subscription URL returned an HTML web page instead of a valid proxy subscription.\n\nPlease verify the subscription URL."
+        ;;
+      *)
+        msg "Invalid Configuration" "Failed to parse configuration (the subscription URL is invalid, returned an HTML page, or contains no proxy nodes).\n\n${LAST_CONFIG_ERROR:-hiddify-core parse rejected input.}"
+        ;;
+    esac
+    return 1
+  fi
+  return 0
 }
 extract_nodes_json(){
   local parsed_json="$1"
-  jq -c '[.outbounds[]? | select((.type // "") as $t | ($t != "direct" and $t != "block" and $t != "dns" and $t != "selector" and $t != "urltest")) | {
-    tag: (.tag // "unnamed"),
-    type: (.type // "unknown"),
-    server: (.server // (.local_address[0] // "")),
-    server_port: (.server_port // 0),
-    fp: ((.type // "") + "|" + (.server // "") + "|" + ((.server_port // 0) | tostring) + "|" + (.uuid // .password // .private_key // ""))
-  }]' "$parsed_json"
+  jq -c '[
+    (.outbounds[]? | select((.type // "") as $t | ($t != "direct" and $t != "block" and $t != "dns" and $t != "selector" and $t != "urltest")) | {
+      tag: (.tag // "unnamed"),
+      type: (.type // "unknown"),
+      server: (.server // (.local_address[0] // "")),
+      server_port: (.server_port // 0),
+      fp: ((.type // "") + "|" + (.server // "") + "|" + ((.server_port // 0) | tostring) + "|" + (.uuid // .password // .private_key // ""))
+    }),
+    (.endpoints[]? | {
+      tag: (.tag // "unnamed"),
+      type: (.type // "endpoint"),
+      server: (.peers[0].address // .address[0] // ""),
+      server_port: (.peers[0].port // 0),
+      fp: ((.type // "endpoint") + "|" + (.peers[0].address // "") + "|" + ((.peers[0].port // 0) | tostring) + "|" + (.private_key // ""))
+    })
+  ]' "$parsed_json"
 }
 config_save_entry(){
   local name="$1" src_file="$2" source_kind="$3" source_ref="${4:-}"
   valid_config_name "$name" || { warn "Invalid config name '$name' (use [a-zA-Z0-9._-])."; return 1; }
   init_config_store
   local parsed_tmp nodes_json node_count ctype now_ts dest_file summary idx_tmp rc=0
+  ctype=$(detect_config_type "$src_file")
   parsed_tmp=$(mktemp)
   validate_config_with_core "$src_file" "$parsed_tmp" || rc=$?
   if (( rc == 2 )); then
@@ -1138,8 +1305,12 @@ config_save_entry(){
     return 2
   elif (( rc == 3 )); then
     rm -f "$parsed_tmp"
-    warn "Failed to fetch subscription URL for validation."
+    warn "Failed to fetch subscription URL for validation: ${LAST_CONFIG_ERROR:-}"
     return 3
+  elif (( rc == 4 )); then
+    rm -f "$parsed_tmp"
+    warn "Subscription URL returned an HTML page instead of a proxy configuration."
+    return 4
   elif (( rc != 0 )); then
     rm -f "$parsed_tmp"
     warn "Configuration validation failed (hiddify-core parse rejected input)."
@@ -1147,18 +1318,22 @@ config_save_entry(){
   fi
   nodes_json=$(extract_nodes_json "$parsed_tmp")
   node_count=$(jq 'length' <<< "$nodes_json")
-  rm -f "$parsed_tmp"
   if (( node_count == 0 )); then
+    rm -f "$parsed_tmp"
     warn "Parsed configuration contains 0 proxy nodes."
     return 1
   fi
-  ctype=$(detect_config_type "$src_file")
   now_ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   dest_file="$CONFIG_DIR/${name}.cfg"
   summary="${ctype}: ${node_count} node(s)"
   snapshot >/dev/null
-  if [[ "$src_file" != "$dest_file" ]]; then
-    cp "$src_file" "$dest_file"
+  if [[ "$ctype" == "subscription" || "$source_kind" == "url" ]]; then
+    mv "$parsed_tmp" "$dest_file"
+  else
+    rm -f "$parsed_tmp"
+    if [[ "$src_file" != "$dest_file" ]]; then
+      cp "$src_file" "$dest_file"
+    fi
   fi
   chmod 600 "$dest_file"
   idx_tmp=$(mktemp)
@@ -1190,11 +1365,21 @@ config_save_entry(){
   return 0
 }
 config_set_active(){
-  local name="$1" cfg_file idx_tmp
+  local name="$1" cfg_file src_kind src_ref tmp_active tmp_url idx_tmp rc=0
   init_config_store
   cfg_file=$(jq -r --arg n "$name" '.configs[$n].file // empty' "$CONFIG_INDEX")
   if [[ -z "$cfg_file" || ! -r "$cfg_file" ]]; then
     warn "Config '$name' not found."
+    return 1
+  fi
+  src_kind=$(jq -r --arg n "$name" '.configs[$n].source // ""' "$CONFIG_INDEX")
+  src_ref=$(jq -r --arg n "$name" '.configs[$n].source_ref // ""' "$CONFIG_INDEX")
+  tmp_active=$(mktemp)
+  tmp_url=$(mktemp)
+  prepare_active_config "$cfg_file" "$tmp_active" "$tmp_url" || rc=$?
+  if (( rc != 0 )); then
+    rm -f "$tmp_active" "$tmp_url"
+    warn "Failed to prepare active configuration '$name': ${LAST_CONFIG_ERROR:-validation failed}."
     return 1
   fi
   snapshot >/dev/null
@@ -1202,17 +1387,42 @@ config_set_active(){
   jq --arg n "$name" '.active = $n' "$CONFIG_INDEX" > "$idx_tmp"
   mv "$idx_tmp" "$CONFIG_INDEX"
   chmod 600 "$CONFIG_INDEX"
-  cp "$cfg_file" "$ETC/hiddify-links.txt"
+  cp "$tmp_active" "$ETC/hiddify-links.txt"
   chmod 600 "$ETC/hiddify-links.txt"
+  if [[ -s "$tmp_url" ]]; then
+    mv "$tmp_url" "$ETC/hiddify-source-url"
+    chmod 600 "$ETC/hiddify-source-url"
+  elif [[ "$src_kind" == "url" && -n "$src_ref" ]]; then
+    printf '%s\n' "$src_ref" > "$ETC/hiddify-source-url"
+    chmod 600 "$ETC/hiddify-source-url"
+    rm -f "$tmp_url"
+  else
+    rm -f "$tmp_url" "$ETC/hiddify-source-url"
+  fi
   if [[ -d "$STATE/hiddify" ]]; then
-    cp "$cfg_file" "$STATE/hiddify/active-config"
+    mv "$tmp_active" "$STATE/hiddify/active-config"
     if [[ -r "/etc/systemd/system/$HIDDIFY_UNIT" ]] && grep -q '^User=proxyroad-core' "/etc/systemd/system/$HIDDIFY_UNIT" && id -u proxyroad-core >/dev/null 2>&1; then
       chown proxyroad-core:proxyroad-core "$STATE/hiddify/active-config"
     fi
     chmod 600 "$STATE/hiddify/active-config"
     if systemctl is-active --quiet "$HIDDIFY_UNIT" 2>/dev/null; then
-      systemctl restart "$HIDDIFY_UNIT" || warn "Failed to restart $HIDDIFY_UNIT after switching config."
+      if systemctl restart "$HIDDIFY_UNIT"; then
+        local act_port="" i
+        if [[ -r "$STATE/hiddify-start.sh" ]]; then
+          act_port=$(grep -oE -- '--in-proxy-port [^ ]+' "$STATE/hiddify-start.sh" | awk '{print $2; exit}' || true)
+        fi
+        if [[ -n "$act_port" ]]; then
+          for ((i=0; i<10; i++)); do
+            port_in_use "$act_port" && break
+            sleep 0.5
+          done
+        fi
+      else
+        warn "Failed to restart $HIDDIFY_UNIT after switching config."
+      fi
     fi
+  else
+    rm -f "$tmp_active"
   fi
   log "Activated config '$name' ($cfg_file)."
   return 0
@@ -1381,7 +1591,13 @@ config_import_interactive(){
         return 0
       fi
       printf '%s\n' "$url" > "$tmp_in"
-      config_save_entry "$name" "$tmp_in" "url" "$url" || rc=$?
+      local tmp_prepared
+      tmp_prepared=$(mktemp)
+      prepare_active_config "$tmp_in" "$tmp_prepared" || rc=$?
+      if (( rc == 0 )); then
+        config_save_entry "$name" "$tmp_prepared" "url" "$url" || rc=$?
+      fi
+      rm -f "$tmp_prepared"
       ;;
     2)
       local count=0 line
@@ -1438,8 +1654,12 @@ config_import_interactive(){
     msg "Config Imported" "Saved '$name' ($sum)."
   elif (( rc == 2 )); then
     msg "hiddify-core Missing" "Install Hiddify Core first so configs can be validated with 'hiddify-core parse'."
+  elif (( rc == 3 )); then
+    msg "Subscription Fetch Failed" "Could not download subscription URL for '$name'.\n\n${LAST_CONFIG_ERROR:-Check the URL and connectivity.}"
+  elif (( rc == 4 )); then
+    msg "Invalid Subscription (HTML)" "The subscription URL for '$name' returned an HTML web page instead of a proxy subscription."
   else
-    msg "Validation Failed" "Could not validate configuration '$name'. Check format or connectivity."
+    msg "Validation Failed" "Could not validate configuration '$name'. ${LAST_CONFIG_ERROR:-Check format or connectivity.}"
   fi
 }
 config_manager_menu(){
@@ -1705,9 +1925,11 @@ sub_fetch_and_parse(){
   tmp_raw=$(mktemp)
   tmp_hdr=$(mktemp)
   tmp_parsed=$(mktemp)
-  if ! curl -fL --proto '=http,https' --max-time 45 -D "$tmp_hdr" "$url" -o "$tmp_raw" 2>/dev/null || [[ ! -s "$tmp_raw" ]]; then
+  local fetch_rc=0
+  fetch_subscription_body "$url" "$tmp_raw" "$tmp_hdr" || fetch_rc=$?
+  if (( fetch_rc != 0 )); then
     rm -f "$tmp_raw" "$tmp_hdr" "$tmp_parsed"
-    warn "Failed to fetch subscription '$name' from $url."
+    warn "Failed to fetch subscription '$name' from $url (${LAST_CONFIG_ERROR:-fetch error})."
     return 1
   fi
   if ! "$core" parse "$tmp_raw" -o "$tmp_parsed" >/dev/null 2>&1 || [[ ! -s "$tmp_parsed" ]]; then
@@ -2279,7 +2501,13 @@ run_action(){
           [[ -n "$CLI_VALUE" ]] || { rm -f "$imp_tmp"; die "--value URL is required."; }
           [[ "$CLI_VALUE" == https://* || "$CLI_VALUE" == http://* ]] || { rm -f "$imp_tmp"; die "URL must be HTTP(S)."; }
           printf '%s\n' "$CLI_VALUE" > "$imp_tmp"
-          config_save_entry "$CLI_NAME" "$imp_tmp" "url" "$CLI_VALUE" || rc=$?
+          local imp_prepared
+          imp_prepared=$(mktemp)
+          prepare_active_config "$imp_tmp" "$imp_prepared" || rc=$?
+          if (( rc == 0 )); then
+            config_save_entry "$CLI_NAME" "$imp_prepared" "url" "$CLI_VALUE" || rc=$?
+          fi
+          rm -f "$imp_prepared"
           ;;
         links)
           [[ -n "$CLI_VALUE" ]] || { rm -f "$imp_tmp"; die "--value share link(s) required."; }
