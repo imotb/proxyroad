@@ -1,98 +1,335 @@
-# ProxyRoad — Smart Proxy & Tor Toolkit
+# ProxyRoad
 
-Interactive terminal installer, configuration manager, and service toolkit for **Ubuntu and Debian** servers.
+**Smart Proxy & Tor Utility for Ubuntu / Debian servers**
+**پروکسی‌رود — ابزار هوشمند پروکسی و تور برای سرورهای اوبونتو و دبیان**
 
-> Status: v2.0.0 — tested in disposable Debian 12 and Ubuntu 24.04 systemd containers. Always review third-party proxy configurations and test on a disposable VM before production use.
+[![Version](https://img.shields.io/badge/version-2.0.1-blue)](https://github.com/imotb/proxyroad/releases)
+[![Platform](https://img.shields.io/badge/platform-Ubuntu%20%7C%20Debian-orange)](#requirements)
+[![Shell](https://img.shields.io/badge/bash-single--file-green)](#what-is-proxyroad)
+[![License](https://img.shields.io/badge/license-TBD-lightgrey)](#license)
 
-## Features
+**English** | [فارسی](#فارسی)
 
-- English-language ASCII terminal UI powered by `whiptail`, with full cancel/Esc safety and non-interactive `--action` CLI support.
-- **Hiddify Core** installation via the official upstream installer (`proxyroad-hiddify.service`), hardened as unprivileged `proxyroad-core` in local-proxy modes, with optional TUN mode guarded by a 120-second rollback timer (`proxyroad-tun-rollback`) and SSH client route check.
-- **Configuration Manager**: named configurations in `/etc/proxyroad/configs/` (`index.json`), imported from subscription URLs, share links, local files, or pasted text, and validated natively with `hiddify-core parse`.
-- **Latency Benchmark & Best-Node Selection**: concurrent single-node probing under `/var/lib/proxyroad/test/` with `hiddify-core health` + `curl`, ranked results, static winner or `urltest` auto-switching.
-- **Multi-Subscription Manager**: named subscriptions under `/etc/proxyroad/subscriptions/` with `profile-update-interval` tracking, added/lost node diffs, fingerprint-deduplicated merging, and an opt-in systemd update timer (`proxyroad-sub-update.timer`).
-- **Isolated Tor Daemon** (`proxyroad-tor.service`): own `/var/lib/tor-proxyroad/torrc` (`debian-tor`), collision-safe `SocksPort` detection (leaves `tor@default.service` and `/etc/tor/torrc` untouched unless you consent), authenticated `ControlPort` bootstrap monitoring, and support for **obfs4** (Triplebit or manual), **Snowflake**, and **WebTunnel** bridges.
-- **Live Diagnostics & JSON Status**: real-time redrawing diagnostics panel (ESC exits cleanly) and `proxyroad status --json` reporting systemd status, Clash/gRPC proxy state, Tor bootstrap/bridge info, parallel egress IPs, listening sockets, and recent service errors.
-- Network safety invariant: never edits UFW, nftables, iptables, or `sshd_config`, and captures pre-change snapshots under `/var/backups/proxyroad/`.
+---
 
-## Supported systems
+## What is ProxyRoad?
 
-- Ubuntu 24.04+ with systemd
-- Debian 12+ with systemd
-- CPU architectures supported by the upstream Hiddify Core installer
+ProxyRoad is a **single-file Bash installer and TUI** (`install.sh`) for
+Ubuntu/Debian servers that installs and manages two independent egress engines:
+
+1. **Hiddify Core client** — installed through the official upstream installer
+   and run as `proxyroad-hiddify.service`, exposing a local **mixed HTTP/SOCKS5**
+   inbound (default port `12334`), with an optional system-wide **TUN/VPN mode**
+   protected by a 120-second rollback timer.
+2. **An isolated Tor daemon** — `proxyroad-tor.service` with its own torrc, its
+   own data directory and SOCKS5 endpoint, supporting **obfs4** (manual or
+   [Triplebit](https://www.triplebit.org/bridges/)), **Snowflake** and
+   **WebTunnel** bridges.
+
+It is designed to be run **over SSH, as root**, with a `whiptail` menu interface
+and an English-only ASCII TUI. Everything it changes lives under ProxyRoad-owned
+paths; it **never** edits firewall rules or the SSH daemon configuration.
+
+## Key features
+
+- **Least privilege by default** — in local-proxy mode the service runs as an
+  unprivileged `proxyroad-core` user with **zero capabilities**
+  (`NoNewPrivileges`, `ProtectSystem=strict`); root / `CAP_NET_ADMIN` is used
+  only for TUN mode.
+- **SSH-safety guardrails** — before enabling TUN, the script verifies your SSH
+  client IP is routable, offers an opt-in boot toggle (default **off**), schedules
+  a **120-second rollback timer**, and ships a manual
+  `proxyroad-tun-rollback [--now|--cancel]` command.
+- **Never touches distro services** — uses its own isolated Tor instance; if the
+  distribution Tor occupies port 9050, ProxyRoad auto-selects a free isolated
+  port (e.g. `9052`) and only disables the distro service after explicit consent.
+- **Configuration Manager** — import from subscription URL, share link(s),
+  local file or pasted text; every import is validated with `hiddify-core parse`.
+- **Per-node benchmark** — splits a config into single-node probes (max **3
+  concurrent**, isolated working dirs, always cleaned up), measures median
+  latency and success rate, caches results in `index.json`.
+- **Best-node selection** — rank by *(success rate desc, median latency asc)* and
+  apply a **static winner** or an **auto urltest** outbound with a configurable
+  interval.
+- **Multi-subscription manager** — named subscriptions, on-demand or
+  opt-in systemd-timer auto-update, node **diff (added/lost)**, and
+  **deduplicated merge** across subscriptions.
+- **Live diagnostics** — a redrawing panel and `proxyroad status --json` showing
+  service states, Clash API (`127.0.0.1:16756`) proxies/latencies, gRPC
+  (`127.0.0.1:17078`), Tor bootstrap phase, parallel egress IPs
+  (direct / proxy / Tor), listening ports and the last 10 error lines per service.
+- **Operations hygiene** — `flock` single-instance lock, logrotate rule,
+  pre-change `snapshot()` backups to `/var/backups/proxyroad`, cancel-safe
+  dialogs everywhere (`Esc`/Cancel always returns cleanly).
+
+## Requirements
+
+- Ubuntu 20.04+ or Debian 12+ (x86_64 / arm64 / armv7)
+- `systemd`, root (via SSH or console)
+- Outbound internet for first install
+- Dependencies (`whiptail`, `curl`, `jq`, …) are installed automatically
 
 ## Quick start
 
 ```bash
-sudo apt-get update
-sudo apt-get install -y git
-git clone https://github.com/imotb/proxyroad.git
-cd proxyroad
+curl -fsSL https://raw.githubusercontent.com/imotb/proxyroad/main/install.sh -o install.sh
 sudo bash install.sh
 ```
 
-Or run non-interactively via CLI flags:
+A CLI wrapper is installed to `/usr/local/bin/proxyroad`, so you can also run
+`proxyroad status`, `proxyroad --help`, etc. afterwards.
 
-```bash
-sudo bash install.sh --version
-sudo bash install.sh --help
-sudo proxyroad status --json
+## Main menu
+
+```
+1) Install & Configure       (Hiddify Core or Tor daemon)
+2) Configuration Manager     (import / validate / benchmark / best-node)
+3) Multi-Subscription Manager(add / update / diff / merge / auto-update)
+4) Manage Services           (start / stop / restart / status)
+5) Network Diagnostics & Safety Snapshot
+6) Uninstall ProxyRoad Services
+7) Exit
 ```
 
-## Hiddify modes
+## Non-interactive CLI
 
-1. **Local proxy** — Hiddify Core listens on a local mixed HTTP/SOCKS5 port (default `12334`) under the unprivileged `proxyroad-core` user.
-2. **Shell proxy** — writes an optional environment file under `/etc/proxyroad/proxy.env`. Source it explicitly:
-   `source /etc/proxyroad/proxy.env`.
-3. **TUN** — system-wide traffic capture (`--tun`). Boot persistence is off by default; when opted in, `ExecStartPre` verifies the stored `/etc/proxyroad/ssh-client-ip` is routable before starting, and `proxyroad-tun-rollback` provides a 120-second rollback safety net.
-
-## Tor modes and bridges
-
-ProxyRoad configures an isolated Tor client (auto-selecting a free port such as `9052` if `9050` or `tor@default.service` is already present). Supported bridge modes:
-
-- Direct Tor connection (no bridges)
-- Manual bridge lines (`obfs4`, `snowflake`, or `webtunnel`)
-- Fetching public `obfs4` bridge lines from Triplebit (with manual fallback if challenged)
-- **Snowflake** bridges (installs `snowflake-client`)
-- **WebTunnel** bridges (HTTPS tunnel transport; requires `webtunnel-client` or `lyrebird` binary)
-
-Tor is **not** configured as a full-system VPN. Shell proxy variables are opt-in and do not automatically route systemd services.
-
-## Public sample subscriptions
-
-The installer lists optional third-party public sample sources and asks before downloading. Public proxy lists are untrusted, may be stale, and may expose metadata.
-
-## Service management
+For scripts and CI, every core operation also works without the TUI:
 
 ```bash
-systemctl status proxyroad-hiddify.service
-journalctl -u proxyroad-hiddify.service -f
-systemctl status proxyroad-tor.service
-journalctl -u proxyroad-tor.service -f
 proxyroad status --json
+proxyroad config-import  --name main --from file --value ./links.txt
+proxyroad config-list
+proxyroad config-validate --name main
+proxyroad test-nodes     --name main
+proxyroad select-best    --name main --mode urltest --interval 3m
+proxyroad sub-add        --name sub1 --value https://provider.example/sub
+proxyroad sub-update     --name sub1
+proxyroad sub-diff       --name sub1
+proxyroad sub-merge      --name merged
+proxyroad sub-autoupdate --mode on --interval 12h
+proxyroad uninstall      [--full]
 ```
 
-## Configuration locations
+`--from` accepts `url | links | file | paste`. Run `proxyroad --help` for the
+full option reference (`--name`, `--value`, `--mode`, `--interval`, `--json`,
+`--full`).
 
-- `/etc/proxyroad/` — ProxyRoad-managed configurations, subscriptions, and Tor bridge metadata (`0700` root-only)
-- `/var/lib/proxyroad/` — Hiddify runtime state and isolated test workspaces
-- `/var/lib/tor-proxyroad/` — Isolated Tor `DataDirectory`, `torrc`, and control cookie (`debian-tor`)
-- `/var/log/proxyroad.log` — Installer and action log (rotated via `/etc/logrotate.d/proxyroad`)
-- `/var/backups/proxyroad/` — Pre-change network snapshots
-- `/usr/local/bin/proxyroad` — CLI wrapper installed on first root run
-- `/usr/local/bin/proxyroad-tun-rollback` — Manual 120s TUN rollback helper
+## Paths and services (created by ProxyRoad)
 
-## Upgrading from the old project name
+| Path / Unit | Purpose |
+| :--- | :--- |
+| `/etc/proxyroad/` | Configs (`configs/index.json`), subscriptions, Tor bridges, `ssh-client-ip` |
+| `/var/lib/proxyroad/` | Runtime state (`hiddify-start.sh`, benchmark dirs) |
+| `/var/lib/tor-proxyroad/` | Isolated Tor data dir + `torrc` (owner `debian-tor`, mode `0600`) |
+| `/var/log/proxyroad.log` | Audit log (logrotate-managed) |
+| `/var/backups/proxyroad/` | Pre-change safety snapshots |
+| `proxyroad-hiddify.service` | Hiddify Core client |
+| `proxyroad-tor.service` | Isolated Tor client |
+| `proxyroad-sub-update.timer/.service` | Opt-in subscription auto-update |
+| `proxyroad-tun-rollback` | Manual 120-second TUN rollback command |
 
-If you previously installed the earlier release under a different project name, run that earlier release's full uninstall first so its legacy systemd units and directories are removed cleanly before installing ProxyRoad. ProxyRoad does not include automatic migration shims for legacy paths.
+## Environment variables
 
-## Security notes
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `PROXYROAD_TOR_WAIT_SEC` | `90` | Max wait for Tor bootstrap before warning |
+| `PROXYROAD_TEST_URL` | `https://www.gstatic.com/generate_204` | Benchmark target URL |
+| `PROXYROAD_TEST_TIMEOUT` | `5` | Per-probe timeout (seconds) |
+| `PROXYROAD_SKIP_EGRESS` | `0` | Set `1` to skip egress-IP probing in diagnostics |
+| `PROXYROAD_EGRESS_TIMEOUT` | `4` | Egress probe timeout (seconds) |
 
-- Run only after reviewing `install.sh`.
-- The upstream Hiddify installer is downloaded and executed from the official Hiddify Core repository.
-- Tor bridge lines and third-party proxy subscriptions are untrusted external metadata.
-- The script never modifies firewall rules (`ufw`, `nftables`, `iptables`) or `sshd_config`.
 
-## License
+## Safety promises
 
-MIT. See [LICENSE](LICENSE).
+ProxyRoad **never** edits `ufw` / `nftables` / `iptables` rules, `sshd_config`,
+distribution Tor files (`/etc/tor/torrc`, `tor@default.service`), or anything
+that could drop your SSH session. Public configurations and bridges are treated
+as untrusted third-party data: validated, never executed, and confirmed before use.
+
+## Uninstall
+
+```bash
+proxyroad uninstall        # keep configs (/etc/proxyroad preserved)
+proxyroad uninstall --full # remove everything incl. /etc/proxyroad
+```
+
+Snapshots in `/var/backups/proxyroad` and the audit log are kept intentionally.
+
+## FAQ
+
+**Does it change my server's routing?** Only in TUN mode (opt-in), which is
+guarded by the 120-second rollback timer and the SSH-route pre-check.
+
+**Can I run Hiddify and Tor at the same time?** Yes — they are independent
+services; use Tor for a SOCKS5 endpoint and Hiddify for a mixed port.
+
+**Where do benchmark results come from?** `hiddify-core health` plus 3 `curl`
+samples per node; the median latency and success rate are stored in
+`configs/index.json`.
+
+
+---
+---
+
+# فارسی
+
+**پروکسی‌رود — ابزار هوشمند پروکسی و تور برای سرورهای اوبونتو و دبیان**
+
+[English](#what-is-proxyroad) | **فارسی**
+
+## پروکسی‌رود چیست؟
+
+پروکسی‌رود یک **نصاب و رابط منویی تک‌فایلی** به زبان بش (`install.sh`) برای
+سرورهای اوبونتو و دبیان است که دو موتور خروجی مستقل را نصب و مدیریت می‌کند:
+
+1. **کلاینت هیدیفای‌کور** — با نصب‌کننده رسمی پروژه هیدیفای نصب می‌شود و به
+   شکل سرویس `proxyroad-hiddify.service` اجرا می‌گردد؛ یک پورت محلی
+   **HTTP/SOCKS5 ترکیبی** (پیش‌فرض `12334`) در اختیار می‌گذارد و در صورت نیاز
+   حالت **TUN/VPN سراسری** با تایمر بازگشت خودکار ۱۲۰ ثانیه‌ای را نیز پشتیبانی می‌کند.
+2. **سرویس تور ایزوله** — سرویس `proxyroad-tor.service` با torrc و پوشه داده و
+   پورت SOCKS5 مستقل خودش، با پشتیبانی از بریج‌های **obfs4** (دستی یا از
+   [تریپل‌بیت](https://www.triplebit.org/bridges/))، **Snowflake** و **WebTunnel**.
+
+این ابزار برای اجرای **روی سرور، از طریق SSH و با کاربر root** طراحی شده است و
+رابط آن منوی `whiptail` با TUI انگلیسی (ASCII) است. همه تغییرات فقط در مسیرهای
+متعلق به خود پروژه انجام می‌شود و هرگز قوانین فایروال یا تنظیمات SSH سرور را
+دستکاری نمی‌کند.
+
+## ویژگی‌های کلیدی
+
+- **کمترین دسترسی به‌صورت پیش‌فرض** — در حالت پروکسی محلی، سرویس با کاربر
+  غیرممتاز `proxyroad-core` و **بدون هیچ قابلیت (capability)** اجرا می‌شود
+  (`NoNewPrivileges`، `ProtectSystem=strict`)؛ دسترسی root و `CAP_NET_ADMIN`
+  فقط در حالت TUN استفاده می‌شود.
+- **محافظت از اتصال SSH** — پیش از فعال‌سازی TUN، مسیرپذیریِ IP کلاینت SSH
+  بررسی می‌شود، گزینه بوت خودکار به‌صورت انتخابی (پیش‌فرض **خیر**) ارائه می‌شود و
+  **تایمر بازگشت ۱۲۰ ثانیه‌ای** به‌همراه دستور دستی
+  `proxyroad-tun-rollback [--now|--cancel]` در دسترس است.
+- **دست‌نزدن به سرویس‌های سیستمی** — تورِ اختصاصی و ایزوله اجرا می‌شود؛ اگر تورِ
+  توزیع پورت 9050 را اشغال کرده باشد، پروکسی‌رود به‌طور خودکار یک پورت ایزوله
+  آزاد (مثلاً `9052`) انتخاب می‌کند و تنها با تأیید صریح شما سرویس سیستمی را غیرفعال می‌کند.
+- **مدیریت کانفیگ‌ها** — ورود کانفیگ از آدرس اشتراک، لینک‌های اشتراک‌گذاری،
+  فایل محلی یا متن چسبانده‌شده؛ هر ورودی با `hiddify-core parse` اعتبارسنجی می‌شود.
+- **تست سرعت هر نود** — هر کانفیگ به نودهای تک‌تک شکسته می‌شود (حداکثر **۳
+  probe هم‌زمان**، پوشه کاری ایزوله و با پاک‌سازی خودکار)، میانه تأخیر و نرخ
+  موفقیت اندازه‌گیری و در `index.json` ذخیره می‌شود.
+- **انتخاب بهترین نود** — رتبه‌بندی بر اساس *(نرخ موفقیت نزولی، میانه تأخیر صعودی)*
+  و اعمال نود برنده (**استاتیک**) یا خروجی **urltest خودکار** با فاصله زمانی دلخواه.
+- **مدیریت چند اشتراک** — اشتراک‌های نام‌دار، به‌روزرسانی دستی یا تایمر سیستمی
+  (اختیاری)، **گزارش تغییر نودها (اضافه/حذف‌شده)** و **ادغام بدون تکرار** اشتراک‌ها.
+- **دیاگنوستیک زنده** — پنل زنده و دستور `proxyroad status --json` شامل وضعیت
+  سرویس‌ها، پروکسی‌ها و تأخیرها از Clash API (`127.0.0.1:16756`)، gRPC
+  (`127.0.0.1:17078`)، مرحله bootstrap تور، IPهای خروجی (مستقیم / پروکسی / تور)،
+  پورت‌های شنونده و ۱۰ خطای آخر هر سرویس.
+- **بهداشت عملیات** — قفل تک‌نمونه با `flock`، قانون logrotate، **snapshot**
+  ایمن پیش از هر تغییر در `/var/backups/proxyroad` و لغوپذیریِ همه دیالوگ‌ها
+  (با `Esc`/Cancel همیشه به‌صورت تمیز برمی‌گردد).
+
+## پیش‌نیازها
+
+- اوبونتو ۲۰.۰۴ به بالا یا دبیان ۱۲ به بالا (x86_64 / arm64 / armv7)
+- `systemd` و دسترسی root (از طریق SSH یا کنسول)
+- اینترنت خروجی برای نصب اولیه
+- پیش‌نیازها (`whiptail`، `curl`، `jq` و …) به‌صورت خودکار نصب می‌شوند
+
+## شروع سریع
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/imotb/proxyroad/main/install.sh -o install.sh
+sudo bash install.sh
+```
+
+پس از نصب، یک لفاف اجرایی در `/usr/local/bin/proxyroad` ساخته می‌شود تا بتوانید
+مستقیماً `proxyroad status` یا `proxyroad --help` را اجرا کنید.
+
+## منوی اصلی
+
+```
+1) Install & Configure        (نصب هیدیفای‌کور یا تور)
+2) Configuration Manager      (ورود / اعتبارسنجی / تست نودها / بهترین نود)
+3) Multi-Subscription Manager (افزودن / به‌روزرسانی / مقایسه / ادغام / خودکار)
+4) Manage Services            (start / stop / restart / status)
+5) Network Diagnostics & Safety Snapshot
+6) Uninstall ProxyRoad Services
+7) Exit
+```
+
+## استفاده بدون رابط گرافیکی (CLI)
+
+برای اسکریپت‌ها و CI همه عملیات اصلی بدون TUI هم در دسترس است:
+
+```bash
+proxyroad status --json
+proxyroad config-import  --name main --from file --value ./links.txt
+proxyroad config-list
+proxyroad config-validate --name main
+proxyroad test-nodes     --name main
+proxyroad select-best    --name main --mode urltest --interval 3m
+proxyroad sub-add        --name sub1 --value https://provider.example/sub
+proxyroad sub-update     --name sub1
+proxyroad sub-diff       --name sub1
+proxyroad sub-merge      --name merged
+proxyroad sub-autoupdate --mode on --interval 12h
+proxyroad uninstall      [--full]
+```
+
+مقدار `--from` می‌تواند `url | links | file | paste` باشد. فهرست کامل گزینه‌ها
+(`--name`، `--value`، `--mode`، `--interval`، `--json`، `--full`) در
+`proxyroad --help` آمده است.
+
+## مسیرها و سرویس‌ها (ساخته‌شده توسط پروکسی‌رود)
+
+| مسیر / سرویس | کاربرد |
+| :--- | :--- |
+| `/etc/proxyroad/` | کانفیگ‌ها (`configs/index.json`)، اشتراک‌ها، بریج‌های تور، `ssh-client-ip` |
+| `/var/lib/proxyroad/` | وضعیت زمان اجرا (`hiddify-start.sh`، پوشه‌های تست) |
+| `/var/lib/tor-proxyroad/` | پوشه داده تور ایزوله + `torrc` (مالک `debian-tor`، دسترسی `0600`) |
+| `/var/log/proxyroad.log` | گزارش عملیات (با logrotate مدیریت می‌شود) |
+| `/var/backups/proxyroad/` | snapshotهای ایمن پیش از تغییر |
+| `proxyroad-hiddify.service` | کلاینت هیدیفای‌کور |
+| `proxyroad-tor.service` | کلاینت تور ایزوله |
+| `proxyroad-sub-update.timer/.service` | به‌روزرسانی خودکار اشتراک‌ها (اختیاری) |
+| `proxyroad-tun-rollback` | دستور بازگشت ۱۲۰ ثانیه‌ای TUN |
+
+## متغیرهای محیطی
+
+| متغیر | پیش‌فرض | کاربرد |
+| :--- | :--- | :--- |
+| `PROXYROAD_TOR_WAIT_SEC` | `90` | حداکثر انتظار برای bootstrap تور قبل از هشدار |
+| `PROXYROAD_TEST_URL` | `https://www.gstatic.com/generate_204` | آدرس هدف تست نودها |
+| `PROXYROAD_TEST_TIMEOUT` | `5` | مهلت هر probe (ثانیه) |
+| `PROXYROAD_SKIP_EGRESS` | `0` | با `1` بررسی IP خروجی در دیاگنوستیک غیرفعال می‌شود |
+| `PROXYROAD_EGRESS_TIMEOUT` | `4` | مهلت probe خروجی (ثانیه) |
+
+
+## تعهدات ایمنی
+
+پروکسی‌رود **هرگز** قوانین `ufw` / `nftables` / `iptables`، فایل
+`sshd_config`، فایل‌های تورِ توزیع (`/etc/tor/torrc`، `tor@default.service`) یا
+هر چیزی که بتواند اتصال SSH شما را قطع کند را ویرایش نمی‌کند. کانفیگ‌ها و
+بریج‌های عمومی به‌عنوان داده غیرقابل‌اعتماد شخص ثالث در نظر گرفته می‌شوند:
+اعتبارسنجی می‌شوند، هرگز اجرا نمی‌شوند و پیش از استفاده تأیید می‌گیرند.
+
+## حذف نصب
+
+```bash
+proxyroad uninstall        # کانفیگ‌ها حفظ می‌شوند (/etc/proxyroad باقی می‌ماند)
+proxyroad uninstall --full # حذف کامل شامل /etc/proxyroad
+```
+
+snapshotهای `/var/backups/proxyroad` و گزارش عملیات عمداً حفظ می‌شوند.
+
+## پرسش‌های متداول
+
+**آیا مسیریابی سرور را تغییر می‌دهد؟** فقط در حالت TUN (اختیاری) که با تایمر
+بازگشت ۱۲۰ ثانیه‌ای و بررسی پیشینی مسیر SSH محافظت می‌شود.
+
+**آیا می‌توانم هیدیفای و تور را هم‌زمان اجرا کنم؟** بله — دو سرویس مستقل‌اند؛
+از تور برای پورت SOCKS5 و از هیدیفای برای پورت ترکیبی استفاده کنید.
+
+**نتیجه تست نودها از کجا می‌آید؟** از `hiddify-core health` به‌همراه ۳ نمونه
+`curl` برای هر نود؛ میانه تأخیر و نرخ موفقیت در `configs/index.json` ذخیره می‌شود.
+
+
+## 📜 License
+This project is licensed under the [MIT License](https://raw.githubusercontent.com/imotb/proxyroad/refs/heads/main/LICENSE).
