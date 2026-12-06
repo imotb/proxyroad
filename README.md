@@ -6,7 +6,7 @@
 [![Version](https://img.shields.io/badge/version-2.0.1-blue)](https://github.com/imotb/proxyroad/releases)
 [![Platform](https://img.shields.io/badge/platform-Ubuntu%20%7C%20Debian-orange)](#requirements)
 [![Shell](https://img.shields.io/badge/bash-single--file-green)](#what-is-proxyroad)
-[![License](https://img.shields.io/badge/license-TBD-lightgrey)](#license)
+[![License](https://img.shields.io/badge/license-TBD-lightgrey)](#-license)
 
 **English** | [فارسی](#فارسی)
 
