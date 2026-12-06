@@ -1,9 +1,10 @@
 # ProxyRoad
 
 **Smart Proxy & Tor Utility for Ubuntu / Debian servers**
+
 **پروکسی‌رود — ابزار هوشمند پروکسی و تور برای سرورهای اوبونتو و دبیان**
 
-[![Version](https://img.shields.io/badge/version-2.0.1-blue)](https://github.com/imotb/proxyroad/releases)
+[![Version](https://img.shields.io/badge/version-2.0.2-blue)](https://github.com/imotb/proxyroad/releases)
 [![Platform](https://img.shields.io/badge/platform-Ubuntu%20%7C%20Debian-orange)](#requirements)
 [![Shell](https://img.shields.io/badge/bash-single--file-green)](#what-is-proxyroad)
 [![License](https://img.shields.io/badge/license-TBD-lightgrey)](#-license)
@@ -36,15 +37,9 @@ paths; it **never** edits firewall rules or the SSH daemon configuration.
   unprivileged `proxyroad-core` user with **zero capabilities**
   (`NoNewPrivileges`, `ProtectSystem=strict`); root / `CAP_NET_ADMIN` is used
   only for TUN mode.
-- **SSH-safety guardrails** — before enabling TUN, the script verifies your SSH
-  client IP is routable, offers an opt-in boot toggle (default **off**), schedules
-  a **120-second rollback timer**, and ships a manual
-  `proxyroad-tun-rollback [--now|--cancel]` command.
-- **Never touches distro services** — uses its own isolated Tor instance; if the
-  distribution Tor occupies port 9050, ProxyRoad auto-selects a free isolated
-  port (e.g. `9052`) and only disables the distro service after explicit consent.
-- **Configuration Manager** — import from subscription URL, share link(s),
-  local file or pasted text; every import is validated with `hiddify-core parse`.
+- **SSH-safety guardrails** — before enabling TUN, the script checks `SSH_CONNECTION` (or `/etc/proxyroad/ssh-client-ip`, or prompts for an optional IPv4/IPv6 management IP in a local console session; leaving it blank cleanly cancels TUN mode), verifies the IP is routable, offers an opt-in boot toggle (default **off**), schedules a **120-second rollback timer**, and ships a manual `proxyroad-tun-rollback [--now|--cancel]` command.
+- **Never touches distro services** — uses its own isolated Tor instance; if the distribution Tor occupies port 9050, ProxyRoad auto-selects a free isolated port (e.g. `9052`) and only disables the distro service after explicit consent.
+- **Validated subscription & config pipeline** — subscription URLs (including `#fragment` names) are fetched with the `HiddifyNext/4.0.0` User-Agent, checked against HTML error pages and empty/HTTP-error responses, normalized via `hiddify-core parse` into `/var/lib/proxyroad/hiddify/active-config` (never passing a raw URL line to `run -c`), and verified with a 15-second post-start port health check.
 - **Per-node benchmark** — splits a config into single-node probes (max **3
   concurrent**, isolated working dirs, always cleaned up), measures median
   latency and success rate, caches results in `index.json`.
@@ -118,7 +113,7 @@ full option reference (`--name`, `--value`, `--mode`, `--interval`, `--json`,
 
 | Path / Unit | Purpose |
 | :--- | :--- |
-| `/etc/proxyroad/` | Configs (`configs/index.json`), subscriptions, Tor bridges, `ssh-client-ip` |
+| `/etc/proxyroad/` | Configs (`configs/index.json`), subscriptions, `hiddify-source-url`, Tor bridges, `ssh-client-ip` |
 | `/var/lib/proxyroad/` | Runtime state (`hiddify-start.sh`, benchmark dirs) |
 | `/var/lib/tor-proxyroad/` | Isolated Tor data dir + `torrc` (owner `debian-tor`, mode `0600`) |
 | `/var/log/proxyroad.log` | Audit log (logrotate-managed) |
@@ -167,6 +162,27 @@ services; use Tor for a SOCKS5 endpoint and Hiddify for a mixed port.
 samples per node; the median latency and success rate are stored in
 `configs/index.json`.
 
+### Subscription & TUN behavior and limitations
+
+- **Subscription URLs (`install`, `config-import`, `config-activate`)**:
+  ProxyRoad always fetches the subscription body using the Hiddify User-Agent
+  (`HiddifyNext/4.0.0(linux) like ClashMeta v2ray sing-box`), validates that the
+  response is non-empty and not an HTML page, parses it into normalized
+  sing-box JSON with `hiddify-core parse`, and writes the parsed JSON to
+  `/var/lib/proxyroad/hiddify/active-config` (saving the raw URL in
+  `/etc/proxyroad/hiddify-source-url` or `configs/index.json`).
+  - *Limitation*: Fetching a URL requires outbound connectivity at install,
+    import, or activation time. After installation, `proxyroad-hiddify.service`
+    starts from the already-parsed `active-config` on disk, so reboots do not
+    depend on the subscription server being reachable; to pull fresh nodes from
+    a subscription, use the Multi-Subscription Manager (`sub-update` /
+    `sub-autoupdate`).
+- **TUN mode without SSH (local console)**:
+  When `SSH_CONNECTION` is unset, ProxyRoad checks `/etc/proxyroad/ssh-client-ip`
+  and otherwise prompts for an optional IPv4/IPv6 management address. Leaving
+  the prompt blank cancels TUN mode cleanly so you can use **Local proxy only**
+  mode on a local console.
+
 
 ---
 ---
@@ -201,15 +217,20 @@ samples per node; the median latency and success rate are stored in
   غیرممتاز `proxyroad-core` و **بدون هیچ قابلیت (capability)** اجرا می‌شود
   (`NoNewPrivileges`، `ProtectSystem=strict`)؛ دسترسی root و `CAP_NET_ADMIN`
   فقط در حالت TUN استفاده می‌شود.
-- **محافظت از اتصال SSH** — پیش از فعال‌سازی TUN، مسیرپذیریِ IP کلاینت SSH
-  بررسی می‌شود، گزینه بوت خودکار به‌صورت انتخابی (پیش‌فرض **خیر**) ارائه می‌شود و
-  **تایمر بازگشت ۱۲۰ ثانیه‌ای** به‌همراه دستور دستی
-  `proxyroad-tun-rollback [--now|--cancel]` در دسترس است.
+- **محافظت از اتصال SSH** — پیش از فعال‌سازی TUN، متغیر `SSH_CONNECTION` (یا فایل
+  `/etc/proxyroad/ssh-client-ip` و در نشست کنسول محلی دریافت اختیاری IPv4/IPv6؛
+  خالی‌گذاشتن باعث لغو تمیز حالت TUN می‌شود) و مسیرپذیری آن بررسی می‌شود،
+  گزینه بوت خودکار به‌صورت انتخابی (پیش‌فرض **خیر**) ارائه می‌شود و **تایمر
+  بازگشت ۱۲۰ ثانیه‌ای** به‌همراه دستور دستی `proxyroad-tun-rollback [--now|--cancel]`
+  در دسترس است.
 - **دست‌نزدن به سرویس‌های سیستمی** — تورِ اختصاصی و ایزوله اجرا می‌شود؛ اگر تورِ
   توزیع پورت 9050 را اشغال کرده باشد، پروکسی‌رود به‌طور خودکار یک پورت ایزوله
   آزاد (مثلاً `9052`) انتخاب می‌کند و تنها با تأیید صریح شما سرویس سیستمی را غیرفعال می‌کند.
-- **مدیریت کانفیگ‌ها** — ورود کانفیگ از آدرس اشتراک، لینک‌های اشتراک‌گذاری،
-  فایل محلی یا متن چسبانده‌شده؛ هر ورودی با `hiddify-core parse` اعتبارسنجی می‌شود.
+- **دریافت و اعتبارسنجی اشتراک‌ها** — آدرس اشتراک (حتی با `#fragment`) با
+  User-Agent رسمی `HiddifyNext/4.0.0` دریافت می‌شود، صفحات HTML یا پاسخ‌های
+  خالی پیش از ساخت سرویس رد می‌شوند، خروجی با `hiddify-core parse` به JSON
+  استاندارد تبدیل و در `/var/lib/proxyroad/hiddify/active-config` ذخیره می‌شود
+  و پس از راه‌اندازی تا ۱۵ ثانیه بازشدن پورت بررسی می‌گردد.
 - **تست سرعت هر نود** — هر کانفیگ به نودهای تک‌تک شکسته می‌شود (حداکثر **۳
   probe هم‌زمان**، پوشه کاری ایزوله و با پاک‌سازی خودکار)، میانه تأخیر و نرخ
   موفقیت اندازه‌گیری و در `index.json` ذخیره می‌شود.
@@ -281,7 +302,7 @@ proxyroad uninstall      [--full]
 
 | مسیر / سرویس | کاربرد |
 | :--- | :--- |
-| `/etc/proxyroad/` | کانفیگ‌ها (`configs/index.json`)، اشتراک‌ها، بریج‌های تور، `ssh-client-ip` |
+| `/etc/proxyroad/` | کانفیگ‌ها (`configs/index.json`)، اشتراک‌ها، `hiddify-source-url`، بریج‌های تور، `ssh-client-ip` |
 | `/var/lib/proxyroad/` | وضعیت زمان اجرا (`hiddify-start.sh`، پوشه‌های تست) |
 | `/var/lib/tor-proxyroad/` | پوشه داده تور ایزوله + `torrc` (مالک `debian-tor`، دسترسی `0600`) |
 | `/var/log/proxyroad.log` | گزارش عملیات (با logrotate مدیریت می‌شود) |
@@ -329,6 +350,21 @@ snapshotهای `/var/backups/proxyroad` و گزارش عملیات عمداً ح
 
 **نتیجه تست نودها از کجا می‌آید؟** از `hiddify-core health` به‌همراه ۳ نمونه
 `curl` برای هر نود؛ میانه تأخیر و نرخ موفقیت در `configs/index.json` ذخیره می‌شود.
+
+### رفتار و محدودیت‌های اشتراک و حالت TUN
+
+- **آدرس‌های اشتراک (`install`، `config-import`، `config-activate`)**:
+  متن اشتراک همیشه با User-Agent هیدیفای دریافت، از نظر HTML/خالی‌بودن بررسی،
+  با `hiddify-core parse` به JSON نرمال‌سازی و در `active-config` ذخیره می‌شود
+  (آدرس خام در `/etc/proxyroad/hiddify-source-url` یا `configs/index.json`
+  نگهداری می‌شود و هرگز به‌عنوان فایل کانفیگ مستقیم به `run -c` داده نمی‌شود).
+  *محدودیت*: در زمان نصب/ورود/فعال‌سازی از URL دسترسی به سرور اشتراک لازم است؛
+  اما پس از آن سرویس از `active-config` محلی بالا می‌آید و برای به‌روزرسانی دوره‌ای
+  نودها باید از بخش Multi-Subscription Manager استفاده کرد.
+- **حالت TUN بدون SSH (کنسول محلی)**:
+  در نبود `SSH_CONNECTION`، در صورت نبودن `/etc/proxyroad/ssh-client-ip`، IP
+  مدیریتی به‌صورت اختیاری پرسیده می‌شود و خالی گذاشتن آن حالت TUN را بدون خطا
+  لغو می‌کند تا بتوانید از حالت پروکسی محلی استفاده کنید.
 
 
 ## 📜 License
