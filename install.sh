@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# ProxyRoad - Smart Proxy & Tor Toolkit
+# ProxyRoad - Smart Proxy & Tor Utility
 # Interactive installer for Ubuntu and Debian. English-only TUI.
 # Network safety: never edits firewall rules or SSH daemon configuration.
 set -Eeuo pipefail
 IFS=$'\n\t'
 
 APP="proxyroad"
-PROXYROAD_VERSION="2.0.0"
+PROXYROAD_VERSION="2.0.1"
 ETC="/etc/proxyroad"
 STATE="/var/lib/proxyroad"
 LOG="/var/log/proxyroad.log"
@@ -47,7 +47,7 @@ warn(){ echo -e "${YELLOW}[!]${RESET} $*"; }
 have(){ command -v "$1" >/dev/null 2>&1; }
 port_in_use(){
   local p="$1"
-  ss -lnt 2>/dev/null | awk -v p="[:.]${p}\$" '$4 ~ p { found=1; exit } END { exit found ? 0 : 1 }'
+  ss -lnt 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]${p}$"
 }
 find_free_port(){
   local start="${1:-9052}" exclude="${2:-}" p
@@ -109,7 +109,7 @@ select_tor_socks_port(){
 
 usage(){
   cat <<EOF
-ProxyRoad (Smart Proxy & Tor Toolkit) v$PROXYROAD_VERSION
+ProxyRoad (Smart Proxy & Tor Utility) v$PROXYROAD_VERSION
 Usage: $0 [OPTIONS]
 
 Options:
@@ -273,12 +273,13 @@ banner(){
   clear || true
   echo -e "${CYAN}"
   cat <<'ART'
- ____  ____   ___ __  ____   ______   ___    _    ____
-|  _ \|  _ \ / _ \\ \/ /\ \ / /  _ \ / _ \  / \  |  _ \
-| |_) | |_) | | | |\  /  \ V /| |_) | | | |/ _ \ | | | |
-|  __/|  _ <| |_| |/  \   | | |  _ <| |_| / ___ \| |_| |
-|_|   |_| \_\\___//_/\_\  |_| |_| \_\\___/_/   \_\____/
- Smart Proxy & Tor Toolkit
+ ____  ____   _____  ____   ______   ___    _    ____
+|  _ \|  _ \ / _ \ \/ /\ \ / /  _ \ / _ \  / \  |  _ \
+| |_) | |_) | | | \  /  \ V /| |_) | | | |/ _ \ | | | |
+|  __/|  _ <| |_| /  \   | | |  _ <| |_| / ___ \| |_| |
+|_|   |_| \_\\___/_/\_\  |_| |_| \_\\___/_/   \_\____/
+
+ Smart Proxy & Tor Utility
 ART
   echo -e "${RESET}"
   echo "Server Edition | Ubuntu / Debian | systemd"
@@ -433,7 +434,7 @@ install_hiddify(){
         msg "Unreachable SSH IP" "No current route to SSH client IP $sship."
         return 0
       fi
-      if have docker && [[ -n "$(docker ps -q 2>/dev/null)" ]]; then
+      if have docker && docker ps -q | grep -q .; then
         confirm "Docker Warning" "Docker containers are running. TUN routing may affect their egress. Continue?" || return 0
       fi
       confirm "TUN Safety" "Hiddify TUN can change the default route. A temporary rollback timer will stop Hiddify after 120 seconds unless you confirm connectivity. Continue?" || return 0
@@ -1242,6 +1243,103 @@ config_list_text(){
     end
   ' "$CONFIG_INDEX"
 }
+apply_best_node(){
+  local name="$1" mode="${2:-static}" interval="${3:-3m}"
+  init_config_store
+  local cfg_file parsed_tmp out_tmp win_fp win_tag target_name healthy_count
+  cfg_file=$(jq -r --arg n "$name" '.configs[$n].file // empty' "$CONFIG_INDEX")
+  [[ -r "$cfg_file" ]] || { warn "Config '$name' not found."; return 1; }
+  if ! jq -e --arg n "$name" '(.configs[$n].test_results // []) | length > 0' "$CONFIG_INDEX" >/dev/null 2>&1; then
+    test_config_nodes "$name" || return 1
+  fi
+  healthy_count=$(jq -r --arg n "$name" '[.configs[$n].test_results[]? | select(.success_rate > 0)] | length' "$CONFIG_INDEX")
+  if (( healthy_count == 0 )); then
+    warn "No nodes in '$name' succeeded during probing; applying top-ranked fallback node anyway."
+  fi
+  parsed_tmp=$(mktemp)
+  if ! validate_config_with_core "$cfg_file" "$parsed_tmp"; then
+    rm -f "$parsed_tmp"
+    warn "Failed to parse config '$name'."
+    return 1
+  fi
+  out_tmp=$(mktemp)
+  snapshot >/dev/null
+  if [[ "$mode" == "static" ]]; then
+    win_fp=$(jq -r --arg n "$name" '.configs[$n].test_results[0].fp // empty' "$CONFIG_INDEX")
+    win_tag=$(jq -r --arg n "$name" '.configs[$n].test_results[0].tag // empty' "$CONFIG_INDEX")
+    jq --arg fp "$win_fp" --arg tag "$win_tag" '{
+      outbounds: ([.outbounds[]? | select(
+        ((.type // "") + "|" + (.server // "") + "|" + ((.server_port // 0) | tostring) + "|" + (.uuid // .password // .private_key // "")) == $fp
+        or (.tag // "") == $tag
+      )] | .[0:1])
+    }' "$parsed_tmp" > "$out_tmp"
+    target_name="${name}-best"
+    if [[ "$(jq '.outbounds | length' "$out_tmp")" -eq 0 ]]; then
+      rm -f "$parsed_tmp" "$out_tmp"
+      warn "Could not extract winning node '$win_tag' from '$name'."
+      return 1
+    fi
+    config_save_entry "$target_name" "$out_tmp" "best-static" "$name" || { rm -f "$parsed_tmp" "$out_tmp"; return 1; }
+    config_set_active "$target_name" || { rm -f "$parsed_tmp" "$out_tmp"; return 1; }
+  elif [[ "$mode" == "urltest" ]]; then
+    local tags_json
+    if (( healthy_count > 0 )); then
+      tags_json=$(jq -c --arg n "$name" '[.configs[$n].test_results[] | select(.success_rate > 0) | .tag]' "$CONFIG_INDEX")
+    else
+      tags_json=$(jq -c --arg n "$name" '[.configs[$n].test_results[] | .tag]' "$CONFIG_INDEX")
+    fi
+    jq --argjson tags "$tags_json" --arg iv "$interval" '
+      (.outbounds | map(select((.type // "") as $t | ($t != "direct" and $t != "block" and $t != "dns" and $t != "selector" and $t != "urltest")))) as $nodes |
+      {
+        outbounds: ([{
+          type: "urltest",
+          tag: "auto",
+          outbounds: (if ($tags | length) > 0 then $tags else [$nodes[].tag] end),
+          url: "https://www.gstatic.com/generate_204",
+          interval: $iv,
+          tolerance: 50
+        }] + $nodes)
+      }' "$parsed_tmp" > "$out_tmp"
+    target_name="${name}-auto"
+    config_save_entry "$target_name" "$out_tmp" "best-urltest" "$name" || { rm -f "$parsed_tmp" "$out_tmp"; return 1; }
+    config_set_active "$target_name" || { rm -f "$parsed_tmp" "$out_tmp"; return 1; }
+  else
+    rm -f "$parsed_tmp" "$out_tmp"
+    warn "Unknown selection mode '$mode' (expected static or urltest)."
+    return 1
+  fi
+  rm -f "$parsed_tmp" "$out_tmp"
+  log "Applied best node mode=$mode from '$name' -> active='$target_name'."
+  return 0
+}
+select_best_interactive(){
+  local name="$1" mode_choice interval="3m"
+  if ! jq -e --arg n "$name" '(.configs[$n].test_results // []) | length > 0' "$CONFIG_INDEX" >/dev/null 2>&1; then
+    test_config_nodes "$name" || { msg "Benchmark Failed" "Failed to benchmark '$name'."; return 1; }
+  fi
+  msg "Node Ranking ($name)" "$(format_test_results_table "$name")"
+  mode_choice=$(menu "Apply Best Node" "Choose how to apply the ranked results for '$name':" \
+    "1" "Static winner (single fastest node)" \
+    "2" "Auto urltest (auto-switch best node periodically)") || return 0
+  case "$mode_choice" in
+    1)
+      if apply_best_node "$name" "static"; then
+        msg "Best Node Applied" "Created and activated '${name}-best' (static winner)."
+      else
+        msg "Apply Failed" "Could not apply static winner from '$name'."
+      fi
+      ;;
+    2)
+      interval=$(input "URL-Test Interval" "Enter url-test-interval (e.g. 1m, 3m, 5m):" "3m") || return 0
+      [[ "$interval" =~ ^[0-9]+(s|m|h)$ ]] || { msg "Invalid Interval" "Use duration like 30s, 3m, or 1h."; return 0; }
+      if apply_best_node "$name" "urltest" "$interval"; then
+        msg "Auto URLTest Applied" "Created and activated '${name}-auto' (interval=$interval)."
+      else
+        msg "Apply Failed" "Could not apply auto urltest from '$name'."
+      fi
+      ;;
+  esac
+}
 config_pick_name(){
   local title="$1" prompt="$2"
   init_config_store
@@ -1452,7 +1550,7 @@ test_single_node_worker(){
     outbounds: [$node]
   }' > "$cfg"
 
-  "$core" srun -D "$workdir" -c "$cfg" >"$workdir/core.log" 2>&1 &
+  "$core" -D "$workdir" srun -c "$cfg" >"$workdir/core.log" 2>&1 &
   pid=$!
   echo "$pid" > "$workdir/core.pid"
 
@@ -1590,103 +1688,6 @@ format_test_results_table(){
       "\(.key + 1) | \(.value.tag) | \(.value.type) | \(.value.server):\(.value.server_port) | \(.value.success_rate)% (\(.value.success_count)/\(.value.samples)) | \(if .value.median_ms == null then "fail" else "\(.value.median_ms)ms" end)")
   ' "$CONFIG_INDEX"
 }
-apply_best_node(){
-  local name="$1" mode="${2:-static}" interval="${3:-3m}"
-  init_config_store
-  local cfg_file parsed_tmp out_tmp win_fp win_tag target_name healthy_count
-  cfg_file=$(jq -r --arg n "$name" '.configs[$n].file // empty' "$CONFIG_INDEX")
-  [[ -r "$cfg_file" ]] || { warn "Config '$name' not found."; return 1; }
-  if ! jq -e --arg n "$name" '(.configs[$n].test_results // []) | length > 0' "$CONFIG_INDEX" >/dev/null 2>&1; then
-    test_config_nodes "$name" || return 1
-  fi
-  healthy_count=$(jq -r --arg n "$name" '[.configs[$n].test_results[]? | select(.success_rate > 0)] | length' "$CONFIG_INDEX")
-  if (( healthy_count == 0 )); then
-    warn "No nodes in '$name' succeeded during probing; applying top-ranked fallback node anyway."
-  fi
-  parsed_tmp=$(mktemp)
-  if ! validate_config_with_core "$cfg_file" "$parsed_tmp"; then
-    rm -f "$parsed_tmp"
-    warn "Failed to parse config '$name'."
-    return 1
-  fi
-  out_tmp=$(mktemp)
-  snapshot >/dev/null
-  if [[ "$mode" == "static" ]]; then
-    win_fp=$(jq -r --arg n "$name" '.configs[$n].test_results[0].fp // empty' "$CONFIG_INDEX")
-    win_tag=$(jq -r --arg n "$name" '.configs[$n].test_results[0].tag // empty' "$CONFIG_INDEX")
-    jq --arg fp "$win_fp" --arg tag "$win_tag" '{
-      outbounds: ([.outbounds[]? | select(
-        ((.type // "") + "|" + (.server // "") + "|" + ((.server_port // 0) | tostring) + "|" + (.uuid // .password // .private_key // "")) == $fp
-        or (.tag // "") == $tag
-      )] | .[0:1])
-    }' "$parsed_tmp" > "$out_tmp"
-    target_name="${name}-best"
-    if [[ "$(jq '.outbounds | length' "$out_tmp")" -eq 0 ]]; then
-      rm -f "$parsed_tmp" "$out_tmp"
-      warn "Could not extract winning node '$win_tag' from '$name'."
-      return 1
-    fi
-    config_save_entry "$target_name" "$out_tmp" "best-static" "$name" || { rm -f "$parsed_tmp" "$out_tmp"; return 1; }
-    config_set_active "$target_name" || { rm -f "$parsed_tmp" "$out_tmp"; return 1; }
-  elif [[ "$mode" == "urltest" ]]; then
-    local tags_json
-    if (( healthy_count > 0 )); then
-      tags_json=$(jq -c --arg n "$name" '[.configs[$n].test_results[] | select(.success_rate > 0) | .tag]' "$CONFIG_INDEX")
-    else
-      tags_json=$(jq -c --arg n "$name" '[.configs[$n].test_results[] | .tag]' "$CONFIG_INDEX")
-    fi
-    jq --argjson tags "$tags_json" --arg iv "$interval" '
-      (.outbounds | map(select((.type // "") as $t | ($t != "direct" and $t != "block" and $t != "dns" and $t != "selector" and $t != "urltest")))) as $nodes |
-      {
-        outbounds: ([{
-          type: "urltest",
-          tag: "auto",
-          outbounds: (if ($tags | length) > 0 then $tags else [$nodes[].tag] end),
-          url: "https://www.gstatic.com/generate_204",
-          interval: $iv,
-          tolerance: 50
-        }] + $nodes)
-      }' "$parsed_tmp" > "$out_tmp"
-    target_name="${name}-auto"
-    config_save_entry "$target_name" "$out_tmp" "best-urltest" "$name" || { rm -f "$parsed_tmp" "$out_tmp"; return 1; }
-    config_set_active "$target_name" || { rm -f "$parsed_tmp" "$out_tmp"; return 1; }
-  else
-    rm -f "$parsed_tmp" "$out_tmp"
-    warn "Unknown selection mode '$mode' (expected static or urltest)."
-    return 1
-  fi
-  rm -f "$parsed_tmp" "$out_tmp"
-  log "Applied best node mode=$mode from '$name' -> active='$target_name'."
-  return 0
-}
-select_best_interactive(){
-  local name="$1" mode_choice interval="3m"
-  if ! jq -e --arg n "$name" '(.configs[$n].test_results // []) | length > 0' "$CONFIG_INDEX" >/dev/null 2>&1; then
-    test_config_nodes "$name" || { msg "Benchmark Failed" "Failed to benchmark '$name'."; return 1; }
-  fi
-  msg "Node Ranking ($name)" "$(format_test_results_table "$name")"
-  mode_choice=$(menu "Apply Best Node" "Choose how to apply the ranked results for '$name':" \
-    "1" "Static winner (single fastest node)" \
-    "2" "Auto urltest (auto-switch best node periodically)") || return 0
-  case "$mode_choice" in
-    1)
-      if apply_best_node "$name" "static"; then
-        msg "Best Node Applied" "Created and activated '${name}-best' (static winner)."
-      else
-        msg "Apply Failed" "Could not apply static winner from '$name'."
-      fi
-      ;;
-    2)
-      interval=$(input "URL-Test Interval" "Enter url-test-interval (e.g. 1m, 3m, 5m):" "3m") || return 0
-      [[ "$interval" =~ ^[0-9]+(s|m|h)$ ]] || { msg "Invalid Interval" "Use duration like 30s, 3m, or 1h."; return 0; }
-      if apply_best_node "$name" "urltest" "$interval"; then
-        msg "Auto URLTest Applied" "Created and activated '${name}-auto' (interval=$interval)."
-      else
-        msg "Apply Failed" "Could not apply auto urltest from '$name'."
-      fi
-      ;;
-  esac
-}
 init_sub_store(){
   mkdir -p "$SUB_DIR"
   chmod 700 "$SUB_DIR"
@@ -1798,8 +1799,8 @@ sub_diff_text(){
     .subscriptions[$n] as $s |
     ($s.prev_nodes // []) as $prev |
     ($s.nodes // []) as $cur |
-    ([$prev[].fp] | INDEX(.; .)) as $pmap |
-    ([$cur[].fp] | INDEX(.; .)) as $cmap |
+    ([$prev[].fp] | INDEX(.[]; .)) as $pmap |
+    ([$cur[].fp] | INDEX(.[]; .)) as $cmap |
     [$cur[] | select($pmap[.fp] == null)] as $added |
     [$prev[] | select($cmap[.fp] == null)] as $lost |
     "Subscription: \($n) (prev: \($prev|length), current: \($cur|length))",
