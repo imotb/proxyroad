@@ -68,8 +68,8 @@ paths; it **never** edits firewall rules or the SSH daemon configuration.
 ## Quick start
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/imotb/proxyroad/main/install.sh -o install.sh
-sudo bash install.sh
+curl -fsSL https://raw.githubusercontent.com/imotb/proxyroad/main/install.sh -o proxyroad.sh
+sudo bash proxyroad.sh
 ```
 
 A CLI wrapper is installed to `/usr/local/bin/proxyroad`, so you can also run
@@ -275,8 +275,8 @@ samples per node; the median latency and success rate are stored in
 ## شروع سریع
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/imotb/proxyroad/main/install.sh -o install.sh
-sudo bash install.sh
+curl -fsSL https://raw.githubusercontent.com/imotb/proxyroad/main/install.sh -o proxyroad.sh
+sudo bash proxyroad.sh
 ```
 
 پس از نصب، یک لفاف اجرایی در `/usr/local/bin/proxyroad` ساخته می‌شود تا بتوانید
